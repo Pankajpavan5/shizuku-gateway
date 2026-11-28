@@ -557,10 +557,15 @@ fn build_input(a: &Value) -> Result<String, String> {
 
 fn attr<'a>(tag: &'a str, key: &str) -> String {
     let pat = format!("{key}=\"");
-    let Some(i) = tag.find(&pat) else {
-        return String::new();
+    let rest = if let Some(r) = tag.strip_prefix(&pat) {
+        r
+    } else {
+        let pat_sp = format!(" {key}=\"");
+        let Some(i) = tag.find(&pat_sp) else {
+            return String::new();
+        };
+        &tag[i + pat_sp.len()..]
     };
-    let rest = &tag[i + pat.len()..];
     let end = rest.find('"').unwrap_or(rest.len());
     unescape(&rest[..end])
 }
@@ -633,6 +638,26 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attr_matches_key_at_attribute_boundary() {
+        assert_eq!(
+            attr("<node text=\"clickable=\" clickable=\"false\"/>", "clickable"),
+            "false"
+        );
+        assert_eq!(
+            attr("<node clickable=\"false\" long-clickable=\"true\"/>", "clickable"),
+            "false"
+        );
+        assert_eq!(
+            attr("<node long-clickable=\"true\" clickable=\"false\"/>", "clickable"),
+            "false"
+        );
+        assert_eq!(
+            attr("clickable=\"true\" bounds=\"[0,0][1,1]\"", "clickable"),
+            "true"
+        );
+    }
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
