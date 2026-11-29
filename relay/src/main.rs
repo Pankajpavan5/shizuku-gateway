@@ -214,9 +214,13 @@ async fn relay_loop(st: App, mut socket: WebSocket) {
     let id = st.seq.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
     // Replaced link: wake in-flight senders with Err; pending was bound to it.
-    // Clear pending BEFORE taking link (not nested; lock order link -> pending elsewhere).
-    st.pending.lock().await.clear();
-    let old = st.link.lock().await.replace(Link { id, tx });
+    // Clear pending while holding link (lock order link -> pending); send close after release.
+    let old = {
+        let mut link = st.link.lock().await;
+        let old = link.replace(Link { id, tx });
+        st.pending.lock().await.clear();
+        old
+    };
     if let Some(old) = old {
         let _ = old.tx.send(Out::Close);
     }
