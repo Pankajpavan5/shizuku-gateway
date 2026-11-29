@@ -213,12 +213,13 @@ async fn relay_ws(State(st): State<App>, ws: WebSocketUpgrade) -> Response {
 async fn relay_loop(st: App, mut socket: WebSocket) {
     let id = st.seq.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
+    // Replaced link: wake in-flight senders with Err; pending was bound to it.
+    // Clear pending BEFORE taking link (not nested; lock order link -> pending elsewhere).
+    st.pending.lock().await.clear();
     let old = st.link.lock().await.replace(Link { id, tx });
     if let Some(old) = old {
         let _ = old.tx.send(Out::Close);
     }
-    // Replaced link: wake in-flight senders with Err; pending was bound to it.
-    st.pending.lock().await.clear();
 
     let mut last = Instant::now();
     loop {
@@ -300,16 +301,28 @@ async fn exec_capped(st: &App, cmd: &str, secs: u64, cap: usize) -> Result<Strin
     }
     let _serial = st.exec.lock().await;
 
-    let (tx, link_id) = {
-        let link = st.link.lock().await;
-        match link.as_ref() {
-            Some(l) => (l.tx.clone(), l.id),
-            None => return Err("Device offline. Open the app and press Start.".into()),
-        }
+    let link_id = match st.link.lock().await.as_ref() {
+        Some(l) => l.id,
+        None => return Err("Device offline. Open the app and press Start.".into()),
     };
     let id = st.seq.fetch_add(1, Ordering::SeqCst);
     let (otx, orx) = oneshot::channel();
-    st.pending.lock().await.insert(id, Pending { link: link_id, tx: otx });
+
+    // Lock order link -> pending. Hold link across re-verify + insert;
+    // release pending, then link, before sending.
+    let tx = {
+        let link = st.link.lock().await;
+        let Some(l) = link.as_ref().filter(|l| l.id == link_id) else {
+            return Err("Device link closed.".into());
+        };
+        let tx = l.tx.clone();
+        {
+            let mut pending = st.pending.lock().await;
+            pending.insert(id, Pending { link: link_id, tx: otx });
+        }
+        tx
+    };
+
     if tx.send(Out::Text(json!({"id": id, "cmd": cmd}).to_string())).is_err() {
         st.pending.lock().await.remove(&id);
         return Err("Device link closed.".into());
@@ -334,8 +347,17 @@ async fn exec(st: &App, cmd: &str, secs: u64) -> Result<String, String> {
 }
 
 fn valid_b64(s: &str) -> bool {
-    s.len() % 4 == 0
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    // Base64 structure: len % 4 == 0; body is alnum/+/; `=` padding only in
+    // last block, trailing, count <= 2.
+    if s.len() % 4 != 0 {
+        return false;
+    }
+    let pad = s.len() - s.trim_end_matches('=').len();
+    if pad > 2 {
+        return false;
+    }
+    let body = &s[..s.len() - pad];
+    body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 fn cap_text(s: String, max: usize) -> String {
@@ -619,7 +641,13 @@ fn center(bounds: &str) -> Option<(i32, i32)> {
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse().ok())
         .collect();
-    (n.len() == 4).then(|| ((n[0] + n[2]) / 2, (n[1] + n[3]) / 2))
+    // i64 math: n[0]+n[2] can overflow i32.
+    (n.len() == 4).then(|| {
+        (
+            ((n[0] as i64 + n[2] as i64) / 2) as i32,
+            ((n[1] as i64 + n[3] as i64) / 2) as i32,
+        )
+    })
 }
 
 fn parse_ui(xml: &str) -> String {
@@ -753,12 +781,30 @@ mod tests {
     }
 
     #[test]
+    fn b64_padding_is_strict() {
+        // `=` only in last block, trailing, count <= 2; body alnum/+/; len % 4 == 0.
+        for bad in ["====", "QUJD====", "QUJDR===", "=QUJ", "A==A", "QUJD=RA=", "QUJDRA==QUJD"] {
+            assert!(!valid_b64(bad), "must reject {bad}");
+        }
+        assert!(valid_b64("QUJD"));
+        assert!(valid_b64("QUJDRQ=="));
+        assert!(valid_b64("QUJDRFE="));
+    }
+
+    #[test]
     fn center_parses_signed_bounds() {
         assert_eq!(center("[-5,0][-3,30]"), Some((-4, 15)));
         assert_eq!(center("[0,10][100,30]"), Some((50, 20)));
         assert_eq!(center("[-10,-10][-4,-4]"), Some((-7, -7)));
         assert_eq!(center("[0,0][1]"), None);
         assert_eq!(center(""), None);
+    }
+
+    #[test]
+    fn center_no_i32_overflow() {
+        // (n0 + n2) must not overflow i32; computed in i64.
+        assert_eq!(center("[2147483647,0][2147483647,1]"), Some((2147483647, 0)));
+        assert_eq!(center("[-5,0][-3,30]"), Some((-4, 15)));
     }
 
     #[test]
