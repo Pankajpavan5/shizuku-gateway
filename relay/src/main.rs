@@ -37,7 +37,7 @@ struct App {
     relay_token: Arc<str>,
     link: Arc<Mutex<Option<Link>>>,
     exec: Arc<Mutex<()>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    pending: Arc<Mutex<HashMap<u64, Pending>>>,
     seq: Arc<AtomicU64>,
 }
 
@@ -55,6 +55,11 @@ struct Reply {
     ok: bool,
     out: String,
     code: i64,
+}
+
+struct Pending {
+    link: u64,
+    tx: oneshot::Sender<Reply>,
 }
 
 fn state(mcp: &str, relay: &str) -> App {
@@ -118,12 +123,17 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
 }
 
 // Compare without an early exit, so timing does not leak the token prefix.
+// Constant-time independent of length: iterate max(len), pad zeros, fold length mismatch in.
 fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
+    let n = a.len().max(b.len());
+    let mut acc = (a.len() != b.len()) as u8;
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        acc |= x ^ y;
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    acc == 0
 }
 
 async fn root() -> impl IntoResponse {
@@ -143,10 +153,20 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
         Ok(v) => v,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
     };
+    // JSON-RPC 2.0 minimal correctness.
+    if !req.is_object() {
+        return rpc_err(Value::Null, -32600, "invalid request".into());
+    }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let method = req["method"].as_str().unwrap_or("");
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return rpc_err(id, -32600, "jsonrpc must be \"2.0\"".into());
+    }
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return rpc_err(id, -32600, "method must be a string".into());
+    };
     let params = &req["params"];
 
+    // notifications/* and no-id notifications: 202, no exec, no reply (validated above).
     if method.starts_with("notifications/") || req.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();
     }
@@ -175,15 +195,13 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
                 .into_response(),
             };
         }
-        _ => {
-            return Json(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": {"code": -32601, "message": format!("unknown method: {method}")}
-            }))
-            .into_response()
-        }
+        _ => return rpc_err(id, -32601, format!("unknown method: {method}")),
     };
     Json(json!({"jsonrpc": "2.0", "id": id, "result": out})).into_response()
+}
+
+fn rpc_err(id: Value, code: i64, message: String) -> Response {
+    Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})).into_response()
 }
 
 // ---------- device link ----------
@@ -199,6 +217,8 @@ async fn relay_loop(st: App, mut socket: WebSocket) {
     if let Some(old) = old {
         let _ = old.tx.send(Out::Close);
     }
+    // Replaced link: wake in-flight senders with Err; pending was bound to it.
+    st.pending.lock().await.clear();
 
     let mut last = Instant::now();
     loop {
@@ -226,8 +246,16 @@ async fn relay_loop(st: App, mut socket: WebSocket) {
                                             out: v["out"].as_str().unwrap_or("").to_string(),
                                             code: v["code"].as_i64().unwrap_or(-1),
                                         };
-                                        if let Some(tx) = st.pending.lock().await.remove(&rid) {
-                                            let _ = tx.send(r);
+                                        // Only satisfy if sender socket id == pending.link AND still current link.
+                                        let is_current =
+                                            st.link.lock().await.as_ref().is_some_and(|l| l.id == id);
+                                        if is_current {
+                                            let mut pending = st.pending.lock().await;
+                                            if pending.get(&rid).is_some_and(|p| p.link == id) {
+                                                if let Some(p) = pending.remove(&rid) {
+                                                    let _ = p.tx.send(r);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -272,16 +300,16 @@ async fn exec_capped(st: &App, cmd: &str, secs: u64, cap: usize) -> Result<Strin
     }
     let _serial = st.exec.lock().await;
 
-    let tx = {
+    let (tx, link_id) = {
         let link = st.link.lock().await;
         match link.as_ref() {
-            Some(l) => l.tx.clone(),
+            Some(l) => (l.tx.clone(), l.id),
             None => return Err("Device offline. Open the app and press Start.".into()),
         }
     };
     let id = st.seq.fetch_add(1, Ordering::SeqCst);
     let (otx, orx) = oneshot::channel();
-    st.pending.lock().await.insert(id, otx);
+    st.pending.lock().await.insert(id, Pending { link: link_id, tx: otx });
     if tx.send(Out::Text(json!({"id": id, "cmd": cmd}).to_string())).is_err() {
         st.pending.lock().await.remove(&id);
         return Err("Device link closed.".into());
@@ -303,6 +331,11 @@ async fn exec_capped(st: &App, cmd: &str, secs: u64, cap: usize) -> Result<Strin
 
 async fn exec(st: &App, cmd: &str, secs: u64) -> Result<String, String> {
     exec_capped(st, cmd, secs, OUT_CAP).await
+}
+
+fn valid_b64(s: &str) -> bool {
+    s.len() % 4 == 0
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
 }
 
 fn cap_text(s: String, max: usize) -> String {
@@ -448,8 +481,9 @@ async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Value>, String>
             )
             .await?;
             let data: String = out.split_whitespace().collect();
-            if data.len() < 64 {
-                return Err("Empty screenshot. Screen may be off or locked.".into());
+            // No silent truncated base64: reject truncation, short output, bad padding, bad alphabet.
+            if out.contains("[truncated at ") || data.len() < 64 || !valid_b64(&data) {
+                return Err("screenshot too large or invalid".into());
             }
             Ok(vec![json!({"type": "image", "data": data, "mimeType": "image/png"})])
         }
@@ -581,7 +615,7 @@ fn unescape(s: &str) -> String {
 
 fn center(bounds: &str) -> Option<(i32, i32)> {
     let n: Vec<i32> = bounds
-        .split(|c: char| !c.is_ascii_digit())
+        .split(|c: char| !(c.is_ascii_digit() || c == '-'))
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse().ok())
         .collect();
@@ -623,6 +657,10 @@ async fn main() {
     let relay = std::env::var("RELAY_TOKEN").unwrap_or_default();
     if mcp.len() < 32 || relay.len() < 32 {
         eprintln!("Set MCP_HTTP_TOKEN and RELAY_TOKEN (32+ chars each).");
+        std::process::exit(1);
+    }
+    if mcp == relay {
+        eprintln!("MCP_HTTP_TOKEN and RELAY_TOKEN must differ.");
         std::process::exit(1);
     }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(10_000);
@@ -687,6 +725,40 @@ mod tests {
         assert!(ct_eq("abc", "abc"));
         assert!(!ct_eq("abc", "abd"));
         assert!(!ct_eq("abc", "ab"));
+        // constant-time independent of length: diff lengths still false, content still checked
+        assert!(!ct_eq("abc", "abcd"));
+        assert!(!ct_eq("abcd", "abc"));
+        assert!(!ct_eq("abc", "abd\0"));
+        assert!(!ct_eq("a", "a\0"));
+        assert!(!ct_eq("", "x"));
+        assert!(ct_eq("", ""));
+    }
+
+    #[test]
+    fn screenshot_b64_validation() {
+        assert!(valid_b64("QUJDREVGR0g=")); // len 12 + pad
+        assert!(!valid_b64("QUJDREVGR0g")); // len 11 not % 4
+        assert!(valid_b64("QUJD")); // "ABC"
+        assert!(valid_b64("QUJDRA=="));
+        assert!(valid_b64("")); // length checked separately
+        // not multiple of 4
+        assert!(!valid_b64("QUJ"));
+        assert!(!valid_b64("QUJDR"));
+        // bad alphabet
+        assert!(!valid_b64("QUJD RA=="));
+        assert!(!valid_b64("QUJDRA=\n"));
+        assert!(!valid_b64("QUJDRA=!"));
+        assert!(!valid_b64("[truncated"));
+        assert!(!valid_b64("QUJD\u{00e9}=="));
+    }
+
+    #[test]
+    fn center_parses_signed_bounds() {
+        assert_eq!(center("[-5,0][-3,30]"), Some((-4, 15)));
+        assert_eq!(center("[0,10][100,30]"), Some((50, 20)));
+        assert_eq!(center("[-10,-10][-4,-4]"), Some((-7, -7)));
+        assert_eq!(center("[0,0][1]"), None);
+        assert_eq!(center(""), None);
     }
 
     #[test]
@@ -763,6 +835,49 @@ mod tests {
         )
         .await;
         assert_eq!(body["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn mcp_invalid_request_32600() {
+        let tok = "mcp-token-0123456789";
+        // non-object body
+        let (_, body) = call(json!("hello"), tok).await;
+        assert_eq!(body["error"]["code"], -32600);
+        let (_, body) = call(json!([1, 2]), tok).await;
+        assert_eq!(body["error"]["code"], -32600);
+        let (_, body) = call(json!(123), tok).await;
+        assert_eq!(body["error"]["code"], -32600);
+        // missing / wrong jsonrpc
+        let (_, body) = call(json!({"id": 1, "method": "ping"}), tok).await;
+        assert_eq!(body["error"]["code"], -32600);
+        let (_, body) = call(json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}), tok).await;
+        assert_eq!(body["error"]["code"], -32600);
+        // missing / non-string method
+        let (_, body) = call(json!({"jsonrpc": "2.0", "id": 1}), tok).await;
+        assert_eq!(body["error"]["code"], -32600);
+        let (_, body) = call(json!({"jsonrpc": "2.0", "id": 1, "method": 5}), tok).await;
+        assert_eq!(body["error"]["code"], -32600);
+        // id passthrough on invalid request
+        let (_, body) = call(json!({"jsonrpc": "2.0", "id": "x", "method": 5}), tok).await;
+        assert_eq!(body["id"], "x");
+    }
+
+    #[tokio::test]
+    async fn mcp_notifications_202_no_reply() {
+        let tok = "mcp-token-0123456789";
+        // notifications/* -> 202 no exec
+        let (status, _) = call(
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            tok,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // no-id notification -> 202 no exec no reply (validated jsonrpc + method first)
+        let (status, _) = call(json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "doctor"}}), tok).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // notification with bad jsonrpc still rejected
+        let (_, body) = call(json!({"jsonrpc": "1.0", "method": "notifications/initialized"}), tok).await;
+        assert_eq!(body["error"]["code"], -32600);
     }
 
     #[tokio::test]
