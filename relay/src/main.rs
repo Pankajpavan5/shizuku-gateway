@@ -30,7 +30,7 @@ use tokio::{
 };
 
 mod arena;
-use arena::{run_tool as arena_run_tool, tools as arena_tools};
+use arena::{record_exec, run_tool as arena_run_tool, tools as arena_tools};
 
 const OUT_CAP: usize = 256 * 1024;
 const SHOT_CAP: usize = 8 * 1024 * 1024;
@@ -90,6 +90,7 @@ fn state(mcp: &str, relay: &str) -> App {
 }
 
 // Public so the arena module can run adb commands on a chosen device.
+// Every attempt (success, exit failure, timeout, closed link) is activity-logged.
 pub(crate) async fn exec_cmd(
     st: &App,
     dev: Option<&str>,
@@ -97,15 +98,21 @@ pub(crate) async fn exec_cmd(
     secs: u64,
     cap: usize,
 ) -> Result<String, String> {
+    let started = Instant::now();
     // Pick target device + its per-device exec lock under the links lock.
-    let (tx, exec, link_id, key) = {
+    let picked = {
         let links = st.links.lock().await;
-        let key = pick_device(&links, dev)?;
-        let l = links.get(&key).unwrap();
-        let link_id = l.link_id;
-        let tx = l.tx.clone();
-        let exec = l.exec.clone();
-        (tx, exec, link_id, key)
+        pick_device(&links, dev).map(|key| {
+            let l = links.get(&key).unwrap();
+            (l.tx.clone(), l.exec.clone(), l.link_id, key)
+        })
+    };
+    let (tx, exec, link_id, key) = match picked {
+        Ok(v) => v,
+        Err(e) => {
+            record_exec(st, dev.unwrap_or("*"), cmd, false, -1, started.elapsed().as_millis() as u64, &e).await;
+            return Err(e);
+        }
     };
 
     let id = st.seq.fetch_add(1, Ordering::SeqCst);
@@ -126,24 +133,38 @@ pub(crate) async fn exec_cmd(
     };
     if !current {
         st.pending.lock().await.remove(&id);
-        return Err("Device link closed.".into());
+        let e = "Device link closed.";
+        record_exec(st, &key, cmd, false, -1, started.elapsed().as_millis() as u64, e).await;
+        return Err(e.into());
     }
 
     if tx.send(Out::Text(json!({"id": id, "cmd": cmd}).to_string())).is_err() {
         st.pending.lock().await.remove(&id);
-        return Err("Device link closed.".into());
+        let e = "Device link closed.";
+        record_exec(st, &key, cmd, false, -1, started.elapsed().as_millis() as u64, e).await;
+        return Err(e.into());
     }
 
     match timeout(Duration::from_secs(secs), orx).await {
-        Ok(Ok(r)) if r.ok => Ok(cap_text(r.out, cap)),
-        Ok(Ok(r)) => Err(cap_text(
-            format!("exit {}\n{}", r.code, r.out.trim_end()),
-            cap.min(8192),
-        )),
-        Ok(Err(_)) => Err("Device link closed.".into()),
+        Ok(Ok(r)) if r.ok => {
+            record_exec(st, &key, cmd, true, r.code, started.elapsed().as_millis() as u64, &r.out).await;
+            Ok(cap_text(r.out, cap))
+        }
+        Ok(Ok(r)) => {
+            let msg = format!("exit {}\n{}", r.code, r.out.trim_end());
+            record_exec(st, &key, cmd, false, r.code, started.elapsed().as_millis() as u64, &r.out).await;
+            Err(cap_text(msg, cap.min(8192)))
+        }
+        Ok(Err(_)) => {
+            let e = "Device link closed.";
+            record_exec(st, &key, cmd, false, -1, started.elapsed().as_millis() as u64, e).await;
+            Err(e.into())
+        }
         Err(_) => {
             st.pending.lock().await.remove(&id);
-            Err(format!("Device timeout after {secs}s."))
+            let e = format!("Device timeout after {secs}s.");
+            record_exec(st, &key, cmd, false, -1, started.elapsed().as_millis() as u64, &e).await;
+            Err(e)
         }
     }
 }
@@ -166,7 +187,9 @@ fn router(st: App) -> Router {
         .route("/mcp", mcp)
         .route("/relay", relay)
         .route("/devices", devices)
-        .route("/devices.html", get(devices_page).layer(axum::middleware::from_fn_with_state(st.clone(), mcp_gate)))
+        // Static page carries no data; it stays open so a browser can render the token field.
+        // The /devices JSON it calls remains token-gated.
+        .route("/devices.html", get(devices_page))
         .with_state(st)
 }
 
@@ -347,8 +370,9 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = &params["arguments"];
+            let caller = arena::agent_of(headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or(""));
             return match if arena_tools().as_array().unwrap().iter().any(|t| t["name"] == name) {
-                arena_run_tool(&st, name, args).await
+                arena_run_tool(&st, name, args, &caller).await
             } else {
                 run_relay_tool(&st, name, args).await
             } {
@@ -1151,6 +1175,143 @@ mod tests {
 
         assert_eq!(task.await.unwrap().unwrap(), "hi\n");
         assert!(st.pending.lock().await.is_empty());
+    }
+
+    async fn fake_link(st: &App, key: &str, link_id: u64) -> mpsc::UnboundedReceiver<Out> {
+        let (tx, rx) = mpsc::unbounded_channel::<Out>();
+        st.links.lock().await.insert(
+            key.to_string(),
+            Link {
+                link_id,
+                device_id: key.to_string(),
+                name: String::new(),
+                model: String::new(),
+                android: String::new(),
+                sdk: 0,
+                locked: false,
+                connected_at: now_secs(),
+                exec: Arc::new(Mutex::new(())),
+                tx,
+            },
+        );
+        rx
+    }
+
+    fn tool_text(v: &[Value]) -> String {
+        v.iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Spawn an arena tool call, answer its single device command, return the tool result.
+    async fn drive_arena(
+        st: &App,
+        name: &'static str,
+        args: Value,
+        rx: &mut mpsc::UnboundedReceiver<Out>,
+        ok: bool,
+        out: &str,
+        code: i64,
+    ) -> Result<Vec<Value>, String> {
+        let s = st.clone();
+        let task = tokio::spawn(async move { arena_run_tool(&s, name, &args, "").await });
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("device command")
+            .expect("channel open");
+        let id = match frame {
+            Out::Text(t) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                v["id"].as_u64().unwrap()
+            }
+            _ => panic!("expected text command"),
+        };
+        {
+            let mut pending = st.pending.lock().await;
+            if let Some(p) = pending.remove(&id) {
+                let _ = p.tx.send(Reply {
+                    ok,
+                    out: out.to_string(),
+                    code,
+                });
+            }
+        }
+        task.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn arena_shortcut_and_logs_roundtrip() {
+        let st = test_state();
+        let mut rx = fake_link(&st, "dev-a", 1).await;
+
+        let added = arena_run_tool(
+            &st,
+            "shortcut_add",
+            &json!({"name": "Probe9F3a", "command": "echo probe-ok-9f3a", "sender": "Tester9"}),
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(tool_text(&added).contains("saved"), "shortcut_add: {added:?}");
+
+        let ran = drive_arena(
+            &st,
+            "shortcut_run",
+            json!({"name": "Probe9F3a", "device": "dev-a"}),
+            &mut rx,
+            true,
+            "probe-ok-9f3a\n",
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(tool_text(&ran).contains("probe-ok-9f3a"), "shortcut_run: {ran:?}");
+
+        // Failure path must be logged too (exit code 3, not success-only).
+        let failed = drive_arena(
+            &st,
+            "run",
+            json!({"command": "echo fail-9f3a; exit 3", "device": "dev-a"}),
+            &mut rx,
+            false,
+            "bad3",
+            3,
+        )
+        .await;
+        assert!(failed.is_err(), "exit-3 run must error");
+
+        let logs = arena_run_tool(&st, "logs", &json!({"limit": 50, "hours": 24}), "")
+            .await
+            .unwrap();
+        let lt = tool_text(&logs);
+        assert!(lt.contains("echo probe-ok-9f3a"), "logs missing success entry:\n{lt}");
+        assert!(lt.contains("echo fail-9f3a"), "logs missing failure entry:\n{lt}");
+        assert!(lt.contains("\"code\": 3"), "logs missing exit code 3:\n{lt}");
+        assert!(lt.contains("duration_ms"), "logs missing duration:\n{lt}");
+    }
+
+    #[tokio::test]
+    async fn read_cursor_past_end_clamps() {
+        let st = test_state();
+        arena_run_tool(
+            &st,
+            "say",
+            &json!({"text": "cursor probe 9f3a", "sender": "Tester9", "channel": "test-cur-9f3a"}),
+            "",
+        )
+        .await
+        .unwrap();
+        let out = arena_run_tool(
+            &st,
+            "read",
+            &json!({"channel": "test-cur-9f3a", "sender": "Tester9", "cursor": 999999, "wait": 0}),
+            "",
+        )
+        .await
+        .unwrap();
+        let t = tool_text(&out);
+        assert!(t.contains("\"messages\":[]"), "past-end cursor must clamp to empty, got: {t}");
     }
 
     #[tokio::test]

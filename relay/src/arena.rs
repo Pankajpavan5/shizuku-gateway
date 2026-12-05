@@ -192,6 +192,24 @@ impl ArenaState {
         if agent.is_empty() { String::new() } else { format!("{}|{}", agent.to_ascii_lowercase(), channel) }
     }
 
+    /// Rediscover chat rooms from on-disk `chat*.jsonl` files (survive restart listing).
+    fn rediscover_channels(&mut self) {
+        self.channels.insert(DEFAULT_CHANNEL.to_string());
+        if let Ok(entries) = fs::read_dir(".") {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == "chat.jsonl" {
+                    self.channels.insert(DEFAULT_CHANNEL.to_string());
+                } else if let Some(mid) = name.strip_prefix("chat-").and_then(|s| s.strip_suffix(".jsonl")) {
+                    let c = slug(mid);
+                    if !c.is_empty() {
+                        self.channels.insert(c);
+                    }
+                }
+            }
+        }
+    }
+
     fn senders_and_mentions(&self) -> Vec<String> {
         let mut v: Vec<String> = self.senders.iter().cloned().collect();
         v.extend(self.mentions.keys().cloned());
@@ -205,8 +223,8 @@ pub(crate) fn tools() -> Value {
     json!([
         { "name": "say", "description": "Post to the group chat. Give `to` for a personal 1:1 message (its own channel). Use @Name / @all in the text to alert agents.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "sender": { "type": "string", "description": "Display name (defaults to the caller)" }, "to": { "type": "string", "description": "Personal message recipient" }, "channel": { "type": "string", "description": "Chat room name" } }, "required": ["text"] } },
         { "name": "chat", "description": "Post to a named chat room: `project`, `group`, or any name. Use @Name / @all to alert agents.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "sender": { "type": "string" }, "channel": { "type": "string", "description": "Room name" } }, "required": ["text"] } },
-        { "name": "read", "description": "Grab unread messages of a channel (per-agent cursor, kept across restarts). Waits up to `wait` s (max 30) for something new.", "inputSchema": { "type": "object", "properties": { "cursor": { "type": "integer" }, "wait": { "type": "number", "description": "Seconds to wait" }, "channel": { "type": "string" } } } },
-        { "name": "wait", "description": "Hold the call until a new message lands in `channel`, then return it. `since` is the cursor `read` gave. timeout max 300 s.", "inputSchema": { "type": "object", "properties": { "channel": { "type": "string" }, "timeout": { "type": "number" }, "since": { "type": "integer", "description": "Cursor from read" } } } },
+        { "name": "read", "description": "Grab unread messages of a channel (per-agent cursor, kept across restarts). Waits up to `wait` s (max 30) for something new.", "inputSchema": { "type": "object", "properties": { "cursor": { "type": "integer" }, "sender": { "type": "string", "description": "Your agent name (else caller identity from User-Agent)" }, "wait": { "type": "number", "description": "Seconds to wait" }, "channel": { "type": "string" } } } },
+        { "name": "wait", "description": "Hold the call until a new message lands in `channel`, then return it. `since` is the cursor `read` gave. timeout max 300 s.", "inputSchema": { "type": "object", "properties": { "channel": { "type": "string" }, "sender": { "type": "string", "description": "Your agent name (else caller identity from User-Agent)" }, "timeout": { "type": "number" }, "since": { "type": "integer", "description": "Cursor from read" } } } },
         { "name": "alert", "description": "Alert one agent, several, or @all: posts to the channel and queues it for them so it lands on their next tool call.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "to": { "type": "string", "description": "Agent names or 'all'" }, "sender": { "type": "string" }, "channel": { "type": "string" } }, "required": ["text"] } },
         { "name": "channels", "description": "List the chat rooms that exist, with message counts.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "shortcuts", "description": "List saved command shortcuts (name, command, enabled, run count).", "inputSchema": { "type": "object", "properties": {} } },
@@ -214,7 +232,7 @@ pub(crate) fn tools() -> Value {
         { "name": "shortcut_remove", "description": "Delete a saved shortcut.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] } },
         { "name": "shortcut_toggle", "description": "Enable or disable a shortcut.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "enabled": { "type": "boolean" } }, "required": ["name"] } },
         { "name": "shortcut_run", "description": "Run a saved shortcut by name on the device.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "device": { "type": "string" }, "timeout": { "type": "integer" } }, "required": ["name"] } },
-        { "name": "logs", "description": "Recent commands run on the device: what, where, exit code, how long, who asked. Entries older than 24 h are pruned.", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer" }, "hours": { "type": "number" } } } },
+        { "name": "logs", "description": "Recent commands run on the device: what, where, exit code, duration. Entries older than 24 h are pruned.", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer" }, "hours": { "type": "number" } } } },
         { "name": "click", "description": "Tap the screen at x, y.", "inputSchema": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "device": { "type": "string" } }, "required": ["x", "y"] } },
         { "name": "long_press", "description": "Press and hold at x, y for `ms`.", "inputSchema": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "ms": { "type": "integer", "description": "Milliseconds" }, "device": { "type": "string" } }, "required": ["x", "y"] } },
         { "name": "scroll", "description": "Scroll down/up/left/right across `percent` of the screen, centred.", "inputSchema": { "type": "object", "properties": { "direction": { "type": "string", "description": "down|up|left|right" }, "percent": { "type": "number", "description": "0..1" }, "device": { "type": "string" } } } },
@@ -284,18 +302,50 @@ fn alerts_text(alerts: &[Mention]) -> String {
     format!("[ALERT] {} message(s) mention you - answer them in the chat:\n{}", alerts.len(), lines.join("\n"))
 }
 
-/// Record one executed device/shell command in the activity log (24 h TTL, pruned on write).
-fn log_cmd(state: &mut ArenaState, device: Option<&str>, command: &str, ok: bool, code: i64, out: &str) {
-    state.log_activity(&json!({
+/// Truncate to at most `max` bytes on a char boundary (never panics on multibyte text).
+fn truncate_str(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s[..cut].to_string()
+}
+
+/// Record one executed device command in the activity log (24 h TTL, pruned on write).
+/// Called centrally by `exec_cmd` so every attempt (success, failure, timeout) is logged.
+pub(crate) async fn record_exec(st: &App, device: &str, command: &str, ok: bool, code: i64, duration_ms: u64, out: &str) {
+    let mut s = st.arena.lock().await;
+    s.prune_activity();
+    s.log_activity(&json!({
         "ts": now_secs(),
-        "device": device.unwrap_or("*"),
-        "command": command,
+        "device": device,
+        "command": truncate_str(command, 500),
         "ok": ok,
         "code": code,
-        "output": out,
+        "duration_ms": duration_ms,
+        "by": "mcp",
+        "output": truncate_str(out, 300),
     }));
-    state.prune_activity();
-    state.dirty = true;
+    s.dirty = true;
+}
+
+/// Caller identity from the MCP client's User-Agent (arena-mcp parity).
+/// Explicit `sender` arguments still win in `run_tool`.
+pub(crate) fn agent_of(ua: &str) -> String {
+    let low = ua.to_ascii_lowercase();
+    const NOISE: [&str; 10] = ["curl/", "python-urllib", "python-httpx", "mozilla", "testclient", "okhttp", "go-http-client", "kube-probe", "wget", "healthcheck"];
+    if low.trim_matches('?').is_empty() || NOISE.iter().any(|n| low.contains(n)) {
+        return String::new();
+    }
+    for (tok, name) in [("claude", "Claude"), ("chatgpt", "ChatGPT"), ("qwen", "Qwen"), ("arena", "Arena"), ("cursor", "Cursor"), ("codex", "Codex")] {
+        if low.contains(tok) {
+            return name.to_string();
+        }
+    }
+    slug(ua.split('/').next().unwrap_or(""))
 }
 
 fn read_activity(state: &ArenaState, limit: usize, hours: f64) -> Vec<Value> {
@@ -312,8 +362,9 @@ fn read_activity(state: &ArenaState, limit: usize, hours: f64) -> Vec<Value> {
     out[start..].to_vec()
 }
 
-pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Value>, String> {
-    let agent = a.get("sender").and_then(Value::as_str).unwrap_or("").to_string();
+pub(crate) async fn run_tool(st: &App, name: &str, a: &Value, caller: &str) -> Result<Vec<Value>, String> {
+    let sender_arg = a.get("sender").and_then(Value::as_str).unwrap_or("");
+    let agent = if sender_arg.is_empty() { caller.to_string() } else { sender_arg.to_string() };
 
     match name {
         "say" => {
@@ -324,7 +375,13 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let channel = a.get("channel").and_then(Value::as_str).unwrap_or("").to_string();
             let who = sender.clone();
             let ch = if !channel.is_empty() { slug(&channel) }
-                else if !to.is_empty() { format!("dm-{}-{}", slug(&who), slug(&to)) }
+                else if !to.is_empty() {
+                    let mut pair: Vec<String> = vec![slug(&who), slug(&to)].into_iter().filter(|p| !p.is_empty()).collect();
+                    if pair.is_empty() { pair.push("anon".to_string()); }
+                    pair.sort();
+                    pair.dedup();
+                    format!("dm-{}", pair.join("-"))
+                }
                 else { DEFAULT_CHANNEL.to_string() };
             let mut text2 = text;
             if !to.is_empty() { text2 = format!("@{} {}", canonical(&to), text2); }
@@ -370,6 +427,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let (msgs, new_cursor) = loop {
                 let lines = read_lines(&channel_file(&ch));
                 let n = lines.len();
+                let start = start.min(n);
                 if n > start || !alerts.is_empty() {
                     let msgs: Vec<Value> = lines[start..].iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
                     break (msgs, n as u64);
@@ -435,33 +493,35 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
                     .collect()
             };
             let all = to.to_ascii_lowercase() == "all";
-            let target_str = if all { "all".to_string() } else { targets.join(",") };
-            let text2 = format!("@{} {}", target_str, text);
+            // One queueing path: post_entry's mention router handles @tokens (and drops the sender).
+            let text2 = if all {
+                format!("@all {}", text)
+            } else {
+                let tokens: Vec<String> = targets.iter().map(|t| format!("@{t}")).collect();
+                format!("{} {}", tokens.join(" "), text)
+            };
             {
                 let mut s = st.arena.lock().await;
                 post_entry(&mut s, &text2, &who, &ch);
-                for t in &targets {
-                    s.mentions.entry(t.clone()).or_default().push(Mention {
-                        ts: now_secs(), sender: who.clone(), text: text2.clone(), channel: ch.clone(),
-                    });
-                }
-                for v in s.mentions.values_mut() {
-                    if v.len() > 50 { v.drain(..v.len().saturating_sub(50)); }
-                }
-                s.dirty = true;
             }
-            Ok(vec![json!({ "type": "text", "text": format!("alert posted to #{ch}, queued for {} agent(s)", targets.len()) })])
+            let got = if all {
+                targets.iter().filter(|t| !t.eq_ignore_ascii_case(&who)).count()
+            } else {
+                targets.len()
+            };
+            Ok(vec![json!({ "type": "text", "text": format!("alert posted to #{ch}, queued for {got} agent(s)") })])
         }
         "channels" => {
             let list = {
-                let s = st.arena.lock().await;
+                let mut s = st.arena.lock().await;
+                s.rediscover_channels();
                 let mut out: Vec<Value> = Vec::new();
                 for c in s.channels.iter() {
                     let path = channel_file(c);
                     let lines = read_lines(&path);
                     let last = lines.last().and_then(|l| serde_json::from_str::<Value>(l).ok());
                     let last_sender = last.as_ref().and_then(|v| v.get("sender")).and_then(|v| v.as_str()).map(|s| s.to_string());
-                    let last_text = last.as_ref().and_then(|v| v.get("text")).and_then(|v| v.as_str()).map(|s| s[..s.len().min(80)].to_string());
+                    let last_text = last.as_ref().and_then(|v| v.get("text")).and_then(|v| v.as_str()).map(|s| truncate_str(s, 80));
                     let last_ts = last.as_ref().and_then(|v| v.get("ts")).and_then(|v| v.as_f64()).map(|t| t as i64);
                     out.push(json!({
                         "channel": c,
@@ -497,8 +557,8 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
                 if !s.shortcuts.contains_key(&key) && s.shortcuts.len() >= MAX_SHORTCUTS {
                     return Err(format!("already {MAX_SHORTCUTS} shortcuts - remove one first"));
                 }
-                let sc = Shortcut { name: name.clone(), command: command[..command.len().min(500)].to_string(),
-                    description: description[..description.len().min(200)].to_string(), enabled: true,
+                let sc = Shortcut { name: name.clone(), command: truncate_str(&command, 500),
+                    description: truncate_str(&description, 200), enabled: true,
                     by: agent.clone(), created: now_secs(), runs: 0, last_run: None };
                 s.shortcuts.insert(key.clone(), sc);
                 s.dirty = true;
@@ -559,7 +619,6 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
             {
                 let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, &cmd, true, 0, &out);
                 if let Some(sc) = s.shortcuts.get_mut(&key) {
                     sc.runs = sc.runs.saturating_add(1);
                     sc.last_run = Some(now_secs());
@@ -589,23 +648,15 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let x = num(a, "x")?; let y = num(a, "y")?;
             let cmd = format!("input tap {x} {y}");
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, &cmd, true, 0, &out);
-            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "long_press" => {
             let dev = a.get("device").and_then(Value::as_str);
             let secs: u64 = secs_of(a);
             let x = num(a, "x")?; let y = num(a, "y")?;
-            let ms = a.get("ms").and_then(Value::as_u64).unwrap_or(1000);
+            let ms = a.get("ms").and_then(Value::as_u64).filter(|v| (0..=10000).contains(v)).unwrap_or(1000);
             let cmd = format!("input swipe {x} {y} {x} {y} {ms}");
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, &cmd, true, 0, &out);
-            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "scroll" => {
@@ -622,13 +673,9 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
                 "down" => (cx, cy - (cy as f64 * pct) as i32, cx, cy + (cy as f64 * pct) as i32),
                 "left" => (cx + (cx as f64 * pct) as i32, cy, cx - (cx as f64 * pct) as i32, cy),
                 "right" => (cx - (cx as f64 * pct) as i32, cy, cx + (cx as f64 * pct) as i32, cy),
-                _ => (cx, cy - (cy as f64 * pct) as i32, cx, cy + (cy as f64 * pct) as i32),
+                _ => return Err(format!("direction must be down|up|left|right, got '{direction}'")),
             };
             let out = exec_cmd(st, dev, &format!("input swipe {x1} {y1} {x2} {y2} 300"), secs, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, &format!("input swipe {x1} {y1} {x2} {y2} 300"), true, 0, &out);
-            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "swipe" => {
@@ -636,13 +683,9 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let secs: u64 = secs_of(a);
             let x1 = num(a, "x1")?; let y1 = num(a, "y1")?;
             let x2 = num(a, "x2")?; let y2 = num(a, "y2")?;
-            let ms = a.get("duration_ms").and_then(Value::as_u64).unwrap_or(300);
+            let ms = a.get("duration_ms").and_then(Value::as_u64).filter(|v| (0..=10000).contains(v)).unwrap_or(300);
             let cmd = format!("input swipe {x1} {y1} {x2} {y2} {ms}");
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, &cmd, true, 0, &out);
-            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "type_text" => {
@@ -658,10 +701,6 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             }
             let cmd = format!("input text {}", text.replace(' ', "%s"));
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, &cmd, true, 0, &out);
-            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "key" => {
@@ -676,10 +715,6 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             }
             let cmd = format!("input keyevent {name}");
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, &cmd, true, 0, &out);
-            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "screen_text" => {
@@ -687,20 +722,20 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let secs: u64 = secs_of(a);
             let cmd = "uiautomator dump /data/local/tmp/.relay_ui.xml >/dev/null 2>&1; cat /data/local/tmp/.relay_ui.xml";
             let out = exec_cmd(st, dev, cmd, secs, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, cmd, true, 0, &out);
+            let only = a.get("only").and_then(Value::as_str).unwrap_or("all");
+            let limit: usize = a.get("limit").and_then(Value::as_u64).unwrap_or(120).clamp(1, 500) as usize;
+            let parsed = parse_ui(&out);
+            let mut rows: Vec<&str> = parsed.lines().collect();
+            if only == "clickable" {
+                rows.retain(|r| r.contains(" | T | "));
             }
-            Ok(vec![json!({ "type": "text", "text": parse_ui(&out) })])
+            rows.truncate(limit);
+            Ok(vec![json!({ "type": "text", "text": rows.join("\n") })])
         }
         "screen_size" => {
             let dev = a.get("device").and_then(Value::as_str);
             let cmd = "wm size; wm density";
             let out = exec_cmd(st, dev, cmd, 15, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, cmd, true, 0, &out);
-            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "run" => {
@@ -710,10 +745,6 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let dev = a.get("device").and_then(Value::as_str);
             let secs: u64 = secs_of(a);
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
-            {
-                let mut s = st.arena.lock().await;
-                log_cmd(&mut s, dev, &cmd, true, 0, &out);
-            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         _ => Err(format!("unknown arena tool: {name}")),
@@ -721,7 +752,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
 }
 
 fn secs_of(a: &Value) -> u64 {
-    a.get("timeout").and_then(Value::as_u64).unwrap_or(60)
+    a.get("timeout").and_then(Value::as_u64).map(|v| v.clamp(1, EXEC_SECS)).unwrap_or(60)
 }
 
 fn num(a: &Value, k: &str) -> Result<i32, String> {
@@ -746,4 +777,32 @@ fn parse_wm_size(out: &str) -> Option<(i32, i32)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secs_of_is_capped() {
+        assert_eq!(secs_of(&json!({"timeout": 86400})), EXEC_SECS);
+        assert_eq!(secs_of(&json!({"timeout": 0})), 1);
+        assert_eq!(secs_of(&json!({})), 60);
+        assert_eq!(secs_of(&json!({"timeout": 10})), 10);
+    }
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate_str("héllo", 2), "h");
+        assert_eq!(truncate_str("héllo", 3), "hé");
+        assert_eq!(truncate_str("abc", 10), "abc");
+        assert_eq!(truncate_str("", 5), "");
+    }
+
+    #[test]
+    fn agent_of_maps_user_agents() {
+        assert_eq!(agent_of("Claude/1.0"), "Claude");
+        assert_eq!(agent_of("curl/8.0"), "");
+        assert_eq!(agent_of(""), "");
+    }
 }

@@ -35,8 +35,8 @@ device runs one command at a time; different devices run in parallel. The agent
 picks the target device per call with `device`; the relay picks it only when one
 device is connected. Reconnecting the same device replaces its old link.
 
-Open `GET /devices.html` (bearer token = MCP_HTTP_TOKEN) for a live device list,
-or `GET /devices` for JSON.
+Open `GET /devices.html` for a live device list page (paste your MCP_HTTP_TOKEN
+into the page; the underlying `GET /devices` JSON requires it).
 
 ## 1. Deploy the relay to Render
 

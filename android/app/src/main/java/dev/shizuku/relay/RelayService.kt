@@ -135,7 +135,7 @@ class RelayService : Service() {
                 JSONObject().put(
                     "hello",
                     JSONObject()
-                        .put("device_id", Settings.Secure.getString(this.contentResolver, Settings.Secure.ANDROID_ID))
+                        .put("device_id", Settings.Secure.getString(this@RelayService.contentResolver, Settings.Secure.ANDROID_ID))
                         .put("model", Build.MODEL)
                         .put("android", Build.VERSION.RELEASE)
                         .put("sdk", Build.VERSION.SDK_INT),
