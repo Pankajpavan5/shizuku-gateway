@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use crate::{exec_cmd, App, OUT_CAP};
+use crate::{exec_cmd, parse_ui, App, EXEC_SECS, OUT_CAP};
 
 const DEFAULT_CHANNEL: &str = "group";
 const MAX_SHORTCUTS: usize = 50;
@@ -224,7 +224,6 @@ pub(crate) fn tools() -> Value {
         { "name": "screen_text", "description": "Read every on-screen element with its tap point.", "inputSchema": { "type": "object", "properties": { "only": { "type": "string", "description": "all|clickable|..." }, "limit": { "type": "integer" }, "device": { "type": "string" } } } },
         { "name": "screen_size", "description": "Screen width/height/density via wm size/density.", "inputSchema": { "type": "object", "properties": { "device": { "type": "string" }, "refresh": { "type": "boolean" } } } },
         { "name": "run", "description": "Run one shell command on the device (alias of adb_shell).", "inputSchema": { "type": "object", "properties": { "command": { "type": "string", "description": "Shell command" }, "device": { "type": "string" }, "timeout": { "type": "integer" } }, "required": ["command"] } },
-        { "name": "devices", "description": "Connected devices online (alias of connected_devices_online).", "inputSchema": { "type": "object", "properties": {} } },
     ])
 }
 
@@ -285,6 +284,20 @@ fn alerts_text(alerts: &[Mention]) -> String {
     format!("[ALERT] {} message(s) mention you - answer them in the chat:\n{}", alerts.len(), lines.join("\n"))
 }
 
+/// Record one executed device/shell command in the activity log (24 h TTL, pruned on write).
+fn log_cmd(state: &mut ArenaState, device: Option<&str>, command: &str, ok: bool, code: i64, out: &str) {
+    state.log_activity(&json!({
+        "ts": now_secs(),
+        "device": device.unwrap_or("*"),
+        "command": command,
+        "ok": ok,
+        "code": code,
+        "output": out,
+    }));
+    state.prune_activity();
+    state.dirty = true;
+}
+
 fn read_activity(state: &ArenaState, limit: usize, hours: f64) -> Vec<Value> {
     let cutoff = if hours > 0.0 { now_secs() - hours * 3600.0 } else { 0.0 };
     let Some(lines) = std::fs::read_to_string(&state.activity_path).ok()
@@ -342,10 +355,11 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
         "read" => {
             let channel = a.get("channel").and_then(Value::as_str).unwrap_or(DEFAULT_CHANNEL).to_string();
             let ch = slug(&channel);
+            let client_cursor: Option<u64> = a.get("cursor").and_then(Value::as_u64);
             let cursor: u64 = {
                 let s = st.arena.lock().await;
                 let key = ArenaState::cursor_key(&agent, &ch);
-                s.cursors.get(&key).copied().unwrap_or(0)
+                client_cursor.unwrap_or_else(|| s.cursors.get(&key).copied().unwrap_or(0))
             };
             let wait: f64 = a.get("wait").and_then(Value::as_f64).unwrap_or(5.0).clamp(0.0, 30.0);
             let alerts = { let mut s = st.arena.lock().await; take_mentions(&mut s, &agent) };
@@ -483,7 +497,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
                 if !s.shortcuts.contains_key(&key) && s.shortcuts.len() >= MAX_SHORTCUTS {
                     return Err(format!("already {MAX_SHORTCUTS} shortcuts - remove one first"));
                 }
-                let sc = Shortcut { name: key.clone(), command: command[..command.len().min(500)].to_string(),
+                let sc = Shortcut { name: name.clone(), command: command[..command.len().min(500)].to_string(),
                     description: description[..description.len().min(200)].to_string(), enabled: true,
                     by: agent.clone(), created: now_secs(), runs: 0, last_run: None };
                 s.shortcuts.insert(key.clone(), sc);
@@ -529,6 +543,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let key = slug(&name);
             let dev = a.get("device").and_then(Value::as_str);
             let timeout: u64 = a.get("timeout").and_then(Value::as_u64).unwrap_or(60);
+            let secs: u64 = timeout.min(EXEC_SECS);
             let cmd = {
                 let s = st.arena.lock().await;
                 match s.shortcuts.get(&key) {
@@ -541,9 +556,10 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
                     None => return Ok(vec![json!({ "type": "text", "text": format!("no shortcut named '{key}' - see shortcuts()") })]),
                 }
             };
-            let out = exec_cmd(st, dev, &cmd, timeout, OUT_CAP).await?;
+            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
             {
                 let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, &cmd, true, 0, &out);
                 if let Some(sc) = s.shortcuts.get_mut(&key) {
                     sc.runs = sc.runs.saturating_add(1);
                     sc.last_run = Some(now_secs());
@@ -570,16 +586,26 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
         "click" => {
             let dev = a.get("device").and_then(Value::as_str);
             let secs: u64 = secs_of(a);
-            let x = num(a, "x"); let y = num(a, "y");
-            let out = exec_cmd(st, dev, &format!("input tap {x} {y}"), secs, OUT_CAP).await?;
+            let x = num(a, "x")?; let y = num(a, "y")?;
+            let cmd = format!("input tap {x} {y}");
+            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, &cmd, true, 0, &out);
+            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "long_press" => {
             let dev = a.get("device").and_then(Value::as_str);
             let secs: u64 = secs_of(a);
-            let x = num(a, "x"); let y = num(a, "y");
+            let x = num(a, "x")?; let y = num(a, "y")?;
             let ms = a.get("ms").and_then(Value::as_u64).unwrap_or(1000);
-            let out = exec_cmd(st, dev, &format!("input swipe {x} {y} {x} {y} {ms}"), secs, OUT_CAP).await?;
+            let cmd = format!("input swipe {x} {y} {x} {y} {ms}");
+            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, &cmd, true, 0, &out);
+            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "scroll" => {
@@ -599,13 +625,24 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
                 _ => (cx, cy - (cy as f64 * pct) as i32, cx, cy + (cy as f64 * pct) as i32),
             };
             let out = exec_cmd(st, dev, &format!("input swipe {x1} {y1} {x2} {y2} 300"), secs, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, &format!("input swipe {x1} {y1} {x2} {y2} 300"), true, 0, &out);
+            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "swipe" => {
             let dev = a.get("device").and_then(Value::as_str);
             let secs: u64 = secs_of(a);
-            let cmd = format!("input swipe {} {} {} {} {}", num(a,"x1"), num(a,"y1"), num(a,"x2"), num(a,"y2"), a.get("duration_ms").and_then(Value::as_u64).unwrap_or(300));
+            let x1 = num(a, "x1")?; let y1 = num(a, "y1")?;
+            let x2 = num(a, "x2")?; let y2 = num(a, "y2")?;
+            let ms = a.get("duration_ms").and_then(Value::as_u64).unwrap_or(300);
+            let cmd = format!("input swipe {x1} {y1} {x2} {y2} {ms}");
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, &cmd, true, 0, &out);
+            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "type_text" => {
@@ -613,37 +650,72 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Valu
             let secs: u64 = secs_of(a);
             let text = a.get("text").and_then(Value::as_str).unwrap_or("");
             if text.is_empty() { return Err("text is required".into()); }
-            let out = exec_cmd(st, dev, &format!("input text '{}'", esc(text)), secs, OUT_CAP).await?;
+            if !text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " .,:/@_+-".contains(c))
+            {
+                return Err("text allows ASCII letters, digits and .,:/@_+- only".into());
+            }
+            let cmd = format!("input text {}", text.replace(' ', "%s"));
+            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, &cmd, true, 0, &out);
+            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "key" => {
             let dev = a.get("device").and_then(Value::as_str);
             let secs: u64 = secs_of(a);
             let name = a.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() { return Err("name is required".into()); }
-            let out = exec_cmd(st, dev, &format!("input keyevent {name}"), secs, OUT_CAP).await?;
+            let ok = !name.is_empty()
+                && name.len() <= 40
+                && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if !ok {
+                return Err("key must be A-Z, 0-9 or _, e.g. HOME".into());
+            }
+            let cmd = format!("input keyevent {name}");
+            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, &cmd, true, 0, &out);
+            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "screen_text" => {
             let dev = a.get("device").and_then(Value::as_str);
             let secs: u64 = secs_of(a);
-            let out = exec_cmd(st, dev, "uiautomator dump /data/local/tmp/.relay_ui.xml >/dev/null 2>&1; cat /data/local/tmp/.relay_ui.xml", secs, OUT_CAP).await?;
-            Ok(vec![json!({ "type": "text", "text": format_ui(&out) })])
+            let cmd = "uiautomator dump /data/local/tmp/.relay_ui.xml >/dev/null 2>&1; cat /data/local/tmp/.relay_ui.xml";
+            let out = exec_cmd(st, dev, cmd, secs, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, cmd, true, 0, &out);
+            }
+            Ok(vec![json!({ "type": "text", "text": parse_ui(&out) })])
         }
         "screen_size" => {
             let dev = a.get("device").and_then(Value::as_str);
-            let out = exec_cmd(st, dev, "wm size; wm density", 15, OUT_CAP).await?;
+            let cmd = "wm size; wm density";
+            let out = exec_cmd(st, dev, cmd, 15, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, cmd, true, 0, &out);
+            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "run" => {
             let cmd = a.get("command").and_then(Value::as_str).unwrap_or("").trim().to_string();
             if cmd.is_empty() { return Err("command is required".into()); }
+            if cmd.len() > 4096 { return Err("command too long (max 4096 bytes)".into()); }
             let dev = a.get("device").and_then(Value::as_str);
             let secs: u64 = secs_of(a);
             let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            {
+                let mut s = st.arena.lock().await;
+                log_cmd(&mut s, dev, &cmd, true, 0, &out);
+            }
             Ok(vec![json!({ "type": "text", "text": out })])
         }
-        "devices" => Err("use connected_devices_online".into()),
         _ => Err(format!("unknown arena tool: {name}")),
     }
 }
@@ -652,16 +724,12 @@ fn secs_of(a: &Value) -> u64 {
     a.get("timeout").and_then(Value::as_u64).unwrap_or(60)
 }
 
-fn num(a: &Value, k: &str) -> i32 {
-    a.get(k).and_then(Value::as_i64).unwrap_or(0) as i32
-}
-
-fn esc(s: &str) -> String {
-    s.replace('\'', "'\\''")
-}
-
-fn format_ui(out: &str) -> String {
-    out.lines().take(120).map(|l| l.to_string()).collect::<Vec<_>>().join("\n")
+fn num(a: &Value, k: &str) -> Result<i32, String> {
+    a.get(k)
+        .and_then(Value::as_i64)
+        .filter(|v| (0..=10000).contains(v))
+        .map(|v| v as i32)
+        .ok_or(format!("{k} is required (0..10000)"))
 }
 
 fn parse_wm_size(out: &str) -> Option<(i32, i32)> {

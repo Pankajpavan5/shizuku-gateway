@@ -127,7 +127,7 @@ curl -s https://<service>.onrender.com/mcp \
 - Output cap: 256 KB. Screenshot cap: 8 MB. Command cap: 4096 bytes.
 - `input text` accepts ASCII letters, digits and `.,:/@_+-` only. Spaces become
   `%s`. Shell text is never passed through.
-- No logs of command output. The Rust server writes one start line only.
+- Command activity is logged to `activity.jsonl` (24 h TTL). Shortcuts live in `state.json` and chat in `chat.jsonl`. On Render's free plan the disk is ephemeral, so persisted state is lost when the service sleeps or redeploys.
 - The phone link drops after 5 minutes of silence. The server sends a WebSocket
   ping every 30 s to check the link. The link accepts the token in the
   `Authorization: Bearer` header only.
@@ -139,8 +139,7 @@ curl -s https://<service>.onrender.com/mcp \
 - The release APK is signed with the key in the repo secrets. Updates install
   over the old version. Keep the keystore safe: a new key means a new app.
 - No update checker and no in-app update flow yet.
-- The free Render plan has no disk. Nothing is stored. Saved commands and logs
-  are not built yet.
+- The free Render plan has no persistent disk. `state.json`, `chat.jsonl` and `activity.jsonl` are written to the working directory but are wiped when the service sleeps or redeploys; treat them as ephemeral caches.
 - `adb_shell` is a full shell. Guard `MCP_HTTP_TOKEN` like a password. Keep
   approval on. With approval on, a command must be 800 characters or less, and
   the phone must be unlocked.

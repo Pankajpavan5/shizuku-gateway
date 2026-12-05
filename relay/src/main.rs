@@ -35,7 +35,7 @@ use arena::{run_tool as arena_run_tool, tools as arena_tools};
 const OUT_CAP: usize = 256 * 1024;
 const SHOT_CAP: usize = 8 * 1024 * 1024;
 const IDLE_SECS: u64 = 300;
-const EXEC_SECS: u64 = 75;
+pub(crate) const EXEC_SECS: u64 = 75;
 
 #[derive(Clone)]
 struct App {
@@ -166,7 +166,7 @@ fn router(st: App) -> Router {
         .route("/mcp", mcp)
         .route("/relay", relay)
         .route("/devices", devices)
-        .route("/devices.html", get(devices_page))
+        .route("/devices.html", get(devices_page).layer(axum::middleware::from_fn_with_state(st.clone(), mcp_gate)))
         .with_state(st)
 }
 
@@ -700,10 +700,6 @@ fn tools() -> Value {
     json!(out)
 }
 
-fn text(s: String) -> Vec<Value> {
-    vec![json!({"type": "text", "text": s})]
-}
-
 fn valid_b64(s: &str) -> bool {
     // Base64 structure: len % 4 == 0; body is alnum/+/; `=` padding only in
     // last block, trailing, count <= 2.
@@ -851,7 +847,7 @@ fn center(bounds: &str) -> Option<(i64, i64)> {
     Some(((x0 + x1) / 2, (y0 + y1) / 2))
 }
 
-fn parse_ui(xml: &str) -> String {
+pub(crate) fn parse_ui(xml: &str) -> String {
     let mut out = String::new();
     for tag in xml.split("><") {
         // each fragment may be "<node ...>" or the last "</hierarchy>"; handle <node ... />
@@ -1022,8 +1018,8 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        // relay 11 + arena 22 = 33
-        assert_eq!(names.len(), 33, "names={names:?}");
+        // relay 11 + arena 21 = 32
+        assert_eq!(names.len(), 32, "names={names:?}");
         assert!(names.contains(&"connected_devices_online"));
         assert!(names.contains(&"screenshot"));
         assert!(names.contains(&"say"));
@@ -1032,7 +1028,6 @@ mod tests {
         assert!(names.contains(&"shortcut_run"));
         assert!(names.contains(&"click"));
         assert!(names.contains(&"logs"));
-        assert!(names.contains(&"devices"));
     }
 
     #[tokio::test]
@@ -1160,78 +1155,75 @@ mod tests {
 
     #[tokio::test]
     async fn two_devices_run_in_parallel() {
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message as WsMsg;
-
-        type WsStream = tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >;
-
-        async fn connect(addr: std::net::SocketAddr, device_id: &str, model: &str) -> WsStream {
-            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-            let mut req = format!("ws://{addr}/relay").into_client_request().unwrap();
-            req.headers_mut()
-                .insert("authorization", "Bearer relay-token-0123456789".parse().unwrap());
-            let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-            ws.send(WsMsg::text(
-                json!({"hello":{"model":model,"device_id":device_id}}).to_string(),
-            ))
-            .await
-            .unwrap();
-            ws
-        }
-
-        async fn next_cmd(ws: &mut WsStream) -> Value {
-            loop {
-                match timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap() {
-                    WsMsg::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
-                    _ => {}
-                }
-            }
-        }
-
+        // Deterministic parallel test: two fake device links, both execs in flight at once.
         let st = test_state();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let served = st.clone();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router(served)).await;
-        });
 
-        let mut wa = connect(addr, "dev-a", "Model A").await;
-        let mut wb = connect(addr, "dev-b", "Model B").await;
-        for _ in 0..200 {
-            if st.links.lock().await.len() >= 2 {
-                break;
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel::<Out>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<Out>();
+        let mk_link = |link_id: u64, device_id: &str, tx: mpsc::UnboundedSender<Out>| Link {
+            link_id,
+            device_id: device_id.to_string(),
+            name: String::new(),
+            model: String::new(),
+            android: String::new(),
+            sdk: 0,
+            locked: false,
+            connected_at: now_secs(),
+            exec: Arc::new(Mutex::new(())),
+            tx,
+        };
+        st.links.lock().await.insert("dev-a".into(), mk_link(1, "dev-a", tx_a));
+        st.links.lock().await.insert("dev-b".into(), mk_link(2, "dev-b", tx_b));
+
+        // Launch both execs concurrently: both must be in flight at once.
+        let st_a = st.clone();
+        let st_b = st.clone();
+        let fa = tokio::spawn(async move { exec_cmd(&st_a, Some("dev-a"), "echo A", 5, OUT_CAP).await });
+        let fb = tokio::spawn(async move { exec_cmd(&st_b, Some("dev-b"), "echo B", 5, OUT_CAP).await });
+
+        // Both devices receive a command while both execs are pending (parallel dispatch).
+        let ca = rx_a.recv().await.expect("dev-a command");
+        let cb = rx_b.recv().await.expect("dev-b command");
+        let payload = |t: Out| -> (u64, String) {
+            match t {
+                Out::Text(text) => {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    (
+                        v["id"].as_u64().unwrap(),
+                        v["cmd"].as_str().unwrap().to_string(),
+                    )
+                }
+                _ => panic!("expected text command"),
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let (id_a, cmd_a) = payload(ca);
+        let (id_b, cmd_b) = payload(cb);
+        assert_eq!(cmd_a, "echo A");
+        assert_eq!(cmd_b, "echo B");
+
+        // Reply to both via the pending oneshot channels.
+        {
+            let mut pending = st.pending.lock().await;
+            let tx_a = pending.remove(&id_a).unwrap().tx;
+            let tx_b = pending.remove(&id_b).unwrap().tx;
+            tx_a.send(Reply {
+                ok: true,
+                out: "A\n".into(),
+                code: 0,
+            })
+            .ok();
+            tx_b.send(Reply {
+                ok: true,
+                out: "B\n".into(),
+                code: 0,
+            })
+            .ok();
         }
-        assert_eq!(st.links.lock().await.len(), 2, "both devices registered");
 
-        // Run on dev-a.
-        let ta = st.clone();
-        let fa = tokio::spawn(async move { exec_cmd(&ta, Some("dev-a"), "echo A", 5, OUT_CAP).await });
-        let ca = next_cmd(&mut wa).await;
-        assert_eq!(ca["cmd"], "echo A");
-        wa.send(WsMsg::text(
-            json!({"id": ca["id"], "ok": true, "out": "A\n", "code": 0}).to_string(),
-        ))
-        .await
-        .unwrap();
-        assert_eq!(fa.await.unwrap().unwrap(), "A\n");
-
-        // Run on dev-b while dev-a already finished (proves per-device routing).
-        let tb = st.clone();
-        let fb = tokio::spawn(async move { exec_cmd(&tb, Some("dev-b"), "echo B", 5, OUT_CAP).await });
-        let cb = next_cmd(&mut wb).await;
-        assert_eq!(cb["cmd"], "echo B");
-        wb.send(WsMsg::text(
-            json!({"id": cb["id"], "ok": true, "out": "B\n", "code": 0}).to_string(),
-        ))
-        .await
-        .unwrap();
-        assert_eq!(fb.await.unwrap().unwrap(), "B\n");
-
+        let ra = fa.await.expect("dev-a task").unwrap();
+        let rb = fb.await.expect("dev-b task").unwrap();
+        assert_eq!(ra, "A\n");
+        assert_eq!(rb, "B\n");
         assert!(st.pending.lock().await.is_empty());
     }
 
