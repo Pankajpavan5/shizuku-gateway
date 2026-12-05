@@ -12,12 +12,31 @@ AI client --HTTP--> relay (Render) <--WebSocket-- phone app --Shizuku--> Android
 
 | Part        | Path          | Language | Job                                        |
 | ----------- | ------------- | -------- | ------------------------------------------ |
-| Gateway     | `relay/`      | Rust     | MCP over HTTP, device link, serial queue   |
+| Gateway     | `relay/`      | Rust     | MCP over HTTP, multi-device link, serial queue |
 | Device app  | `android/`    | Kotlin   | Shizuku shell, approval, heartbeat, retry  |
 | Deploy file | `render.yaml` | -        | Render free plan, Docker, health check     |
 
 Tools: `doctor`, `adb_shell`, `device_info`, `ui_dump`, `screenshot`, `input`,
-`current_app`, `screen_state`, `observe`, `notifications`.
+`current_app`, `screen_state`, `observe`, `notifications`, `connected_devices_online`
+plus the arena groups: `say`/`chat`/`read`/`wait`/`alert`/`channels` (group
+chat), `shortcuts`/`shortcut_add`/`shortcut_remove`/`shortcut_toggle`/`shortcut_run`
+(saved commands), `logs` (activity log), and `click`/`long_press`/`scroll`/
+`swipe`/`type_text`/`key`/`screen_text`/`screen_size`/`run` (device screen tools).
+
+Every device tool takes an optional `device` (device id, or name/model): omit it
+when one device is connected; required when several are. `connected_devices_online`
+lists who is online.
+
+## Multi-device
+
+The relay accepts many phone WebSocket links, keyed by a stable Android
+`device_id` (`Settings.Secure.ANDROID_ID`, sent by the app in `hello`). Each
+device runs one command at a time; different devices run in parallel. The agent
+picks the target device per call with `device`; the relay picks it only when one
+device is connected. Reconnecting the same device replaces its old link.
+
+Open `GET /devices.html` (bearer token = MCP_HTTP_TOKEN) for a live device list,
+or `GET /devices` for JSON.
 
 ## 1. Deploy the relay to Render
 

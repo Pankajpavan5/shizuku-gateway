@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -134,6 +135,7 @@ class RelayService : Service() {
                 JSONObject().put(
                     "hello",
                     JSONObject()
+                        .put("device_id", Settings.Secure.getString(this.contentResolver, Settings.Secure.ANDROID_ID))
                         .put("model", Build.MODEL)
                         .put("android", Build.VERSION.RELEASE)
                         .put("sdk", Build.VERSION.SDK_INT),

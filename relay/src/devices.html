@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shizuku Relay — Connected Devices</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 2rem; }
+  h1 { font-size: 1.4rem; }
+  .count { font-size: 2.4rem; font-weight: 700; }
+  .muted { opacity: .6; font-size: .85rem; }
+  table { border-collapse: collapse; width: 100%; margin-top: 1rem; }
+  th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid #8884; vertical-align: top; }
+  .ok { color: #1a9e4b; }
+  .locked { color: #c98a00; }
+  input { padding: .4rem; width: 22rem; max-width: 90%; }
+  button { padding: .4rem .9rem; }
+  #err { color: #d33; margin-top: .6rem; }
+  code { word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>Shizuku Relay — Connected Devices</h1>
+<p class="muted">Multi-device. Auto-refresh every 3 s. Token = MCP_HTTP_TOKEN (Bearer).</p>
+<p>
+  <input id="token" type="password" placeholder="MCP token">
+  <button onclick="saveToken()">Save token</button>
+</p>
+<div><span class="count" id="count">–</span> <span class="muted">connected device(s) online</span></div>
+<div id="err"></div>
+<table id="tbl" hidden>
+  <thead><tr><th>Device id</th><th>Name</th><th>Model</th><th>Android</th><th>SDK</th><th>State</th><th>Connected since</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<script>
+const TOKEN_KEY = 'shizuku_mcp_token';
+const $ = id => document.getElementById(id);
+$('token').value = localStorage.getItem(TOKEN_KEY) || '';
+function saveToken() { localStorage.setItem(TOKEN_KEY, $('token').value.trim()); refresh(); }
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+async function refresh() {
+  const token = (localStorage.getItem(TOKEN_KEY) || $('token').value).trim();
+  $('err').textContent = '';
+  try {
+    const res = await fetch('/devices', { headers: token ? { 'Authorization': 'Bearer ' + token } : {} });
+    if (!res.ok) throw new Error('HTTP ' + res.status + (res.status === 401 ? ' — token wrong?' : ''));
+    const data = await res.json();
+    $('count').textContent = data.online ?? (data.devices || []).length;
+    const rows = (data.devices || []).map(d => `
+      <tr>
+        <td><code>${esc(d.id)}</code></td>
+        <td>${esc(d.name)}</td>
+        <td>${esc(d.model)}</td>
+        <td>${esc(d.android)}</td>
+        <td>${esc(d.sdk)}</td>
+        <td class="${d.locked ? 'locked' : 'ok'}">${d.locked ? 'online · locked' : 'online'}</td>
+        <td class="muted">${d.connected_since ? new Date(d.connected_since * 1000).toLocaleString() : ''}</td>
+      </tr>`).join('');
+    $('rows').innerHTML = rows || '<tr><td colspan="7" class="muted">No devices connected.</td></tr>';
+    $('tbl').hidden = false;
+  } catch (e) {
+    $('err').textContent = 'Cannot load devices: ' + e.message;
+    $('count').textContent = '–';
+  }
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

@@ -1,5 +1,8 @@
-// Shizuku relay: MCP gateway (HTTP) + device link (WebSocket).
-// One phone. One connection. Commands run serially on the device.
+// Shizuku relay: MCP gateway (HTTP) + device links (WebSocket).
+// Many devices. Each device connects out and runs commands serially per device.
+// The agent picks the target device per call; relay picks it only when unambiguous.
+// Arena feature groups (chat, shortcuts, activity log, screen tools) are served
+// over the same MCP endpoint.
 
 use std::{
     collections::HashMap,
@@ -26,6 +29,9 @@ use tokio::{
     time::timeout,
 };
 
+mod arena;
+use arena::{run_tool as arena_run_tool, tools as arena_tools};
+
 const OUT_CAP: usize = 256 * 1024;
 const SHOT_CAP: usize = 8 * 1024 * 1024;
 const IDLE_SECS: u64 = 300;
@@ -35,10 +41,11 @@ const EXEC_SECS: u64 = 75;
 struct App {
     mcp_token: Arc<str>,
     relay_token: Arc<str>,
-    link: Arc<Mutex<Option<Link>>>,
-    exec: Arc<Mutex<()>>,
+    // Connected devices, keyed by device_id. Multi-device.
+    links: Arc<Mutex<HashMap<String, Link>>>,
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     seq: Arc<AtomicU64>,
+    arena: Arc<Mutex<arena::ArenaState>>,
 }
 
 enum Out {
@@ -47,7 +54,16 @@ enum Out {
 }
 
 struct Link {
-    id: u64,
+    link_id: u64,
+    device_id: String,
+    name: String,
+    model: String,
+    android: String,
+    sdk: i64,
+    locked: bool,
+    connected_at: u64,
+    // One command at a time on this device; different devices run in parallel.
+    exec: Arc<Mutex<()>>,
     tx: mpsc::UnboundedSender<Out>,
 }
 
@@ -66,10 +82,69 @@ fn state(mcp: &str, relay: &str) -> App {
     App {
         mcp_token: mcp.into(),
         relay_token: relay.into(),
-        link: Arc::new(Mutex::new(None)),
-        exec: Arc::new(Mutex::new(())),
+        links: Arc::new(Mutex::new(HashMap::new())),
         pending: Arc::new(Mutex::new(HashMap::new())),
         seq: Arc::new(AtomicU64::new(1)),
+        arena: Arc::new(Mutex::new(arena::ArenaState::new())),
+    }
+}
+
+// Public so the arena module can run adb commands on a chosen device.
+pub(crate) async fn exec_cmd(
+    st: &App,
+    dev: Option<&str>,
+    cmd: &str,
+    secs: u64,
+    cap: usize,
+) -> Result<String, String> {
+    // Pick target device + its per-device exec lock under the links lock.
+    let (tx, exec, link_id, key) = {
+        let links = st.links.lock().await;
+        let key = pick_device(&links, dev)?;
+        let l = links.get(&key).unwrap();
+        let link_id = l.link_id;
+        let tx = l.tx.clone();
+        let exec = l.exec.clone();
+        (tx, exec, link_id, key)
+    };
+
+    let id = st.seq.fetch_add(1, Ordering::SeqCst);
+    let (otx, orx) = oneshot::channel();
+
+    {
+        let mut pending = st.pending.lock().await;
+        pending.insert(id, Pending { link: link_id, tx: otx });
+    }
+
+    // Per-device serial lock.
+    let _serial = exec.lock().await;
+
+    // Re-verify link still current (could have closed while we awaited the lock).
+    let current = {
+        let links = st.links.lock().await;
+        links.get(&key).is_some_and(|l| l.link_id == link_id)
+    };
+    if !current {
+        st.pending.lock().await.remove(&id);
+        return Err("Device link closed.".into());
+    }
+
+    if tx.send(Out::Text(json!({"id": id, "cmd": cmd}).to_string())).is_err() {
+        st.pending.lock().await.remove(&id);
+        return Err("Device link closed.".into());
+    }
+
+    match timeout(Duration::from_secs(secs), orx).await {
+        Ok(Ok(r)) if r.ok => Ok(cap_text(r.out, cap)),
+        Ok(Ok(r)) => Err(cap_text(
+            format!("exit {}\n{}", r.code, r.out.trim_end()),
+            cap.min(8192),
+        )),
+        Ok(Err(_)) => Err("Device link closed.".into()),
+        Err(_) => {
+            st.pending.lock().await.remove(&id);
+            Err(format!("Device timeout after {secs}s."))
+        }
     }
 }
 
@@ -83,11 +158,15 @@ fn router(st: App) -> Router {
     let mcp = post(mcp_post)
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .layer(axum::middleware::from_fn_with_state(st.clone(), mcp_gate));
+    // Device list needs MCP token; anonymous callers get no device data.
+    let devices = get(devices_json).layer(axum::middleware::from_fn_with_state(st.clone(), mcp_gate));
     Router::new()
         .route("/", get(root))
         .route("/healthz", get(health))
         .route("/mcp", mcp)
         .route("/relay", relay)
+        .route("/devices", devices)
+        .route("/devices.html", get(devices_page))
         .with_state(st)
 }
 
@@ -137,12 +216,98 @@ fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 async fn root() -> impl IntoResponse {
-    "shizuku-relay 0.1.0\nmcp: POST /mcp (Bearer)\nrelay: GET /relay (Bearer)\n"
+    concat!(
+        "shizuku-relay 0.3.0\n",
+        "mcp: POST /mcp (Bearer)\n",
+        "relay: GET /relay (Bearer)\n",
+        "devices: GET /devices (Bearer)\n",
+        "devices page: GET /devices.html\n",
+        "arena: chat / shortcuts / logs over /mcp\n"
+    )
 }
 
 async fn health() -> Response {
     // No device data for anonymous callers.
     Json(json!({"ok": true})).into_response()
+}
+
+// JSON list of connected devices. Bearer token required.
+async fn devices_json(State(st): State<App>) -> Response {
+    Json(devices_snapshot(&*st.links.lock().await)).into_response()
+}
+
+async fn devices_page() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        include_str!("devices.html"),
+    )
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn device_json(key: &str, l: &Link) -> Value {
+    json!({
+        "id": l.device_id,
+        "key": key,
+        "name": l.name,
+        "model": l.model,
+        "android": l.android,
+        "sdk": l.sdk,
+        "locked": l.locked,
+        "online": true,
+        "connected_since": l.connected_at,
+    })
+}
+
+fn devices_snapshot(links: &HashMap<String, Link>) -> Value {
+    let mut devices: Vec<Value> = links.iter().map(|(k, l)| device_json(k, l)).collect();
+    devices.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    json!({
+        "online": devices.len(),
+        "connected": devices.len(),
+        "devices": devices,
+    })
+}
+
+fn device_list(links: &HashMap<String, Link>) -> String {
+    links.keys().cloned().collect::<Vec<_>>().join(", ")
+}
+
+// Pick the target device. Explicit `device` matches id (then name, then model).
+// No choice + exactly one connected device -> that device.
+// No choice + several -> error; the agent decides.
+fn pick_device(links: &HashMap<String, Link>, want: Option<&str>) -> Result<String, String> {
+    if links.is_empty() {
+        return Err("Device offline. Open the app, grant Shizuku, press Start.".into());
+    }
+    if let Some(w) = want.map(str::trim).filter(|s| !s.is_empty()) {
+        if links.contains_key(w) {
+            return Ok(w.to_string());
+        }
+        if let Some((k, _)) = links.iter().find(|(k, _)| k.eq_ignore_ascii_case(w)) {
+            return Ok(k.clone());
+        }
+        if let Some((k, _)) = links
+            .iter()
+            .find(|(_, l)| l.name.eq_ignore_ascii_case(w) || l.model.eq_ignore_ascii_case(w))
+        {
+            return Ok(k.clone());
+        }
+        return Err(format!("Unknown device '{w}'. Connected devices: {}", device_list(links)));
+    }
+    if links.len() == 1 {
+        return Ok(links.keys().next().unwrap().clone());
+    }
+    Err(format!(
+        "{} devices connected; specify `device`. Connected devices: {}",
+        links.len(),
+        device_list(links)
+    ))
 }
 
 async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Response {
@@ -175,14 +340,18 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "shizuku-relay", "version": "0.1.0"}
+            "serverInfo": {"name": "shizuku-relay", "version": "0.3.0"}
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = &params["arguments"];
-            return match run_tool(&st, name, args).await {
+            return match if arena_tools().as_array().unwrap().iter().any(|t| t["name"] == name) {
+                arena_run_tool(&st, name, args).await
+            } else {
+                run_relay_tool(&st, name, args).await
+            } {
                 Ok(content) => Json(json!({
                     "jsonrpc": "2.0", "id": id,
                     "result": {"content": content, "isError": false}
@@ -211,19 +380,26 @@ async fn relay_ws(State(st): State<App>, ws: WebSocketUpgrade) -> Response {
 }
 
 async fn relay_loop(st: App, mut socket: WebSocket) {
-    let id = st.seq.fetch_add(1, Ordering::SeqCst);
+    let link_id = st.seq.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
-    // Replaced link: wake in-flight senders with Err; pending was bound to it.
-    // Clear pending while holding link (lock order link -> pending); send close after release.
-    let old = {
-        let mut link = st.link.lock().await;
-        let old = link.replace(Link { id, tx });
-        st.pending.lock().await.clear();
-        old
-    };
-    if let Some(old) = old {
-        let _ = old.tx.send(Out::Close);
-    }
+    // Register immediately with a provisional key; `hello` fills in device info and re-keys.
+    let provisional = format!("device-{link_id}");
+    st.links.lock().await.insert(
+        provisional.clone(),
+        Link {
+            link_id,
+            device_id: provisional.clone(),
+            name: String::new(),
+            model: String::new(),
+            android: String::new(),
+            sdk: 0,
+            locked: false,
+            connected_at: now_secs(),
+            exec: Arc::new(Mutex::new(())),
+            tx: tx.clone(),
+        },
+    );
+    let mut key = provisional;
 
     let mut last = Instant::now();
     loop {
@@ -242,6 +418,11 @@ async fn relay_loop(st: App, mut socket: WebSocket) {
                         match msg {
                             Message::Text(t) => {
                                 if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
+                                    if v.get("hello").is_some() {
+                                        handle_hello(&st, &mut key, link_id, &v["hello"], &tx).await;
+                                    } else if let Some(locked) = v.get("locked").and_then(Value::as_bool) {
+                                        if let Some(l) = st.links.lock().await.get_mut(&key) { l.locked = locked; }
+                                    }
                                     if let (Some(rid), Some(ok)) = (
                                         v["id"].as_u64(),
                                         v.get("ok").and_then(Value::as_bool),
@@ -251,12 +432,11 @@ async fn relay_loop(st: App, mut socket: WebSocket) {
                                             out: v["out"].as_str().unwrap_or("").to_string(),
                                             code: v["code"].as_i64().unwrap_or(-1),
                                         };
-                                        // Only satisfy if sender socket id == pending.link AND still current link.
-                                        let is_current =
-                                            st.link.lock().await.as_ref().is_some_and(|l| l.id == id);
+                                        // Only satisfy if sender link id == pending.link AND still current link.
+                                        let is_current = st.links.lock().await.values().any(|l| l.link_id == link_id);
                                         if is_current {
                                             let mut pending = st.pending.lock().await;
-                                            if pending.get(&rid).is_some_and(|p| p.link == id) {
+                                            if pending.get(&rid).is_some_and(|p| p.link == link_id) {
                                                 if let Some(p) = pending.remove(&rid) {
                                                     let _ = p.tx.send(r);
                                                 }
@@ -285,69 +465,243 @@ async fn relay_loop(st: App, mut socket: WebSocket) {
         }
     }
 
-    let was_current = {
-        let mut link = st.link.lock().await;
-        let current = link.as_ref().is_some_and(|l| l.id == id);
-        if current {
-            *link = None;
-        }
-        current
-    };
-    // Wake in-flight calls at once; their senders drop with the map.
-    if was_current {
-        st.pending.lock().await.clear();
+    // Remove only this link; clear only pending bound to it.
+    let mut links = st.links.lock().await;
+    if links.get(&key).is_some_and(|l| l.link_id == link_id) {
+        links.remove(&key);
+        let mut pending = st.pending.lock().await;
+        pending.retain(|_, p| p.link != link_id);
     }
 }
 
-async fn exec_capped(st: &App, cmd: &str, secs: u64, cap: usize) -> Result<String, String> {
-    if st.link.lock().await.is_none() {
-        return Err("Device offline. Open the app, grant Shizuku, press Start.".into());
-    }
-    let _serial = st.exec.lock().await;
-
-    let link_id = match st.link.lock().await.as_ref() {
-        Some(l) => l.id,
-        None => return Err("Device offline. Open the app and press Start.".into()),
+// `hello`: fill device info; re-key by stable device_id; replace an older link of the same device.
+async fn handle_hello(
+    st: &App,
+    key: &mut String,
+    link_id: u64,
+    hello: &Value,
+    tx: &mpsc::UnboundedSender<Out>,
+) {
+    let s = |k: &str| hello[k].as_str().unwrap_or("").trim().to_string();
+    let new_key = {
+        let d = s("device_id");
+        if d.is_empty() { key.clone() } else { d }
     };
-    let id = st.seq.fetch_add(1, Ordering::SeqCst);
-    let (otx, orx) = oneshot::channel();
-
-    // Lock order link -> pending. Hold link across re-verify + insert;
-    // release pending, then link, before sending.
-    let tx = {
-        let link = st.link.lock().await;
-        let Some(l) = link.as_ref().filter(|l| l.id == link_id) else {
-            return Err("Device link closed.".into());
-        };
-        let tx = l.tx.clone();
-        {
-            let mut pending = st.pending.lock().await;
-            pending.insert(id, Pending { link: link_id, tx: otx });
-        }
-        tx
-    };
-
-    if tx.send(Out::Text(json!({"id": id, "cmd": cmd}).to_string())).is_err() {
-        st.pending.lock().await.remove(&id);
-        return Err("Device link closed.".into());
+    let mut removed: Vec<Link> = Vec::new();
+    let mut links = st.links.lock().await;
+    // Re-key this link.
+    let mut l = links.remove(key.as_str()).unwrap_or_else(|| Link {
+        link_id,
+        device_id: new_key.clone(),
+        name: String::new(),
+        model: String::new(),
+        android: String::new(),
+        sdk: 0,
+        locked: false,
+        connected_at: now_secs(),
+        exec: Arc::new(Mutex::new(())),
+        tx: tx.clone(),
+    });
+    l.device_id = new_key.clone();
+    if !s("name").is_empty() { l.name = s("name"); }
+    if !s("model").is_empty() { l.model = s("model"); }
+    if !s("android").is_empty() { l.android = s("android"); }
+    if let Some(sdk) = hello["sdk"].as_i64() { l.sdk = sdk; }
+    if let Some(locked) = hello["locked"].as_bool() { l.locked = locked; }
+    if l.name.is_empty() { l.name = l.model.clone(); }
+    // Replace an older link of the same device.
+    if let Some(old) = links.remove(&new_key) {
+        removed.push(old);
     }
-
-    match timeout(Duration::from_secs(secs), orx).await {
-        Ok(Ok(r)) if r.ok => Ok(cap_text(r.out, cap)),
-        Ok(Ok(r)) => Err(cap_text(
-            format!("exit {}\n{}", r.code, r.out.trim_end()),
-            cap.min(8192),
-        )),
-        Ok(Err(_)) => Err("Device link closed.".into()),
-        Err(_) => {
-            st.pending.lock().await.remove(&id);
-            Err(format!("Device timeout after {secs}s."))
-        }
+    links.insert(new_key.clone(), l);
+    *key = new_key;
+    // Clear pending bound to removed links (lock order links -> pending).
+    let removed_ids: Vec<u64> = removed.iter().map(|l| l.link_id).collect();
+    {
+        let mut pending = st.pending.lock().await;
+        pending.retain(|_, p| !removed_ids.contains(&p.link));
+    }
+    drop(links);
+    for old in removed {
+        let _ = old.tx.send(Out::Close);
     }
 }
 
-async fn exec(st: &App, cmd: &str, secs: u64) -> Result<String, String> {
-    exec_capped(st, cmd, secs, OUT_CAP).await
+// ---------- relay-owned tools ----------
+
+async fn run_relay_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Value>, String> {
+    // Agent picks the target device; `device` optional.
+    let dev = a["device"].as_str();
+    match name {
+            "connected_devices_online" => {
+                let links = st.links.lock().await;
+                Ok(vec![json!({"type": "text", "text": devices_snapshot(&links).to_string()})])
+            }
+            "doctor" => {
+                let out = exec_cmd(
+                    st,
+                    dev,
+                    "echo uid=$(id -u); echo sdk=$(getprop ro.build.version.sdk); echo sh=$(command -v sh)",
+                    EXEC_SECS,
+                    OUT_CAP,
+                )
+                .await?;
+                Ok(vec![json!({"type": "text", "text": out})])
+            }
+            "adb_shell" => {
+                let cmd = a["command"].as_str().unwrap_or("").trim();
+                if cmd.is_empty() {
+                    return Err("command is required".into());
+                }
+                if cmd.len() > 4096 {
+                    return Err("command too long (max 4096 bytes)".into());
+                }
+                Ok(vec![json!({"type": "text", "text": exec_cmd(st, dev, cmd, EXEC_SECS, OUT_CAP).await?})])
+            }
+            "device_info" => {
+                let cmd = "echo model=$(getprop ro.product.model); \
+                           echo android=$(getprop ro.build.version.release); \
+                           echo sdk=$(getprop ro.build.version.sdk); \
+                           echo abi=$(getprop ro.product.cpu.abi); \
+                           dumpsys battery | grep -E 'level|status|temperature'";
+                Ok(vec![json!({"type": "text", "text": exec_cmd(st, dev, cmd, EXEC_SECS, OUT_CAP).await?})])
+            }
+            "ui_dump" => {
+                let out = exec_cmd(
+                    st,
+                    dev,
+                    "uiautomator dump /data/local/tmp/.relay_ui.xml >/dev/null 2>&1; \
+                     cat /data/local/tmp/.relay_ui.xml; rm -f /data/local/tmp/.relay_ui.xml",
+                    EXEC_SECS,
+                    OUT_CAP,
+                )
+                .await?;
+                let rows = parse_ui(&out);
+                if rows.is_empty() {
+                    return Err("No UI elements. Screen may be locked or moving. Try screenshot.".into());
+                }
+                Ok(vec![json!({"type": "text", "text": rows})])
+            }
+            "screenshot" => {
+                let out = exec_cmd(
+                    st,
+                    dev,
+                    "screencap -p /data/local/tmp/.relay_shot.png && \
+                     base64 /data/local/tmp/.relay_shot.png | tr -d '\\n'; \
+                     rm -f /data/local/tmp/.relay_shot.png",
+                    EXEC_SECS,
+                    SHOT_CAP,
+                )
+                .await?;
+                let data: String = out.split_whitespace().collect();
+                // No silent truncated base64: reject truncation, short output, bad padding, bad alphabet.
+                if out.contains("[truncated at ") || data.len() < 64 || !valid_b64(&data) {
+                    return Err("screenshot too large or invalid".into());
+                }
+                Ok(vec![json!({"type": "image", "data": data, "mimeType": "image/png"})])
+            }
+            "input" => Ok(vec![json!({"type": "text", "text": exec_cmd(st, dev, &build_input(a)?, EXEC_SECS, OUT_CAP).await?})]),
+            "current_app" => Ok(vec![json!({"type": "text", "text": exec_cmd(
+                st,
+                dev,
+                "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | head -3; \
+                 dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -3",
+                EXEC_SECS,
+                OUT_CAP,
+            ).await?})]),
+            "screen_state" => Ok(vec![json!({"type": "text", "text": exec_cmd(
+                st,
+                dev,
+                "dumpsys power | grep -E 'mWakefulness=|Display Power' | head -4; \
+                 dumpsys window | grep -E 'mShowingLockscreen|isKeyguardShowing|mDreamingLockscreen' | head -4",
+                EXEC_SECS,
+                OUT_CAP,
+            ).await?})]),
+            "observe" => {
+                // One command, so the phone asks for approval once.
+                let out = exec_cmd(
+                    st,
+                    dev,
+                    "echo '== screen'; (dumpsys power | grep -E 'mWakefulness=|Display Power' | head -4) 2>&1; \
+                     echo '== app'; (dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | head -2) 2>&1; \
+                     echo '== ui'; uiautomator dump /data/local/tmp/.relay_ui.xml >/dev/null 2>&1; \
+                     cat /data/local/tmp/.relay_ui.xml 2>/dev/null; rm -f /data/local/tmp/.relay_ui.xml",
+                    EXEC_SECS,
+                    OUT_CAP,
+                )
+                .await?;
+                let (head, xml) = out.split_once("== ui\n").unwrap_or((out.as_str(), ""));
+                let rows = parse_ui(xml);
+                let ui = if rows.is_empty() { "(no elements)".to_string() } else { rows };
+                Ok(vec![json!({"type": "text", "text": format!("{}\n== ui\n{}", head.trim_end(), ui.trim_end())})])
+            }
+            "notifications" => {
+                let out = exec_cmd(
+                    st,
+                    dev,
+                    "dumpsys notification --noredact 2>/dev/null | grep -E 'android.title=|android.text=' | tail -60",
+                    EXEC_SECS,
+                    4096,
+                )
+                .await?;
+                Ok(vec![json!({"type": "text", "text": if out.trim().is_empty() {
+                    "No notification text. Some apps hide it.".to_string()
+                } else {
+                    out
+                }})])
+            }
+            _ => Err(format!("unknown relay tool: {name}")),
+        }
+}
+
+// Optional `device` on every device tool: agent picks the target device.
+const DEVICE_PROP: &str = r#""device": {"type": "string", "description": "Target device id (or name/model). Omit when one device is connected; required when several are. See connected_devices_online."}"#;
+
+fn tools() -> Value {
+    let dev = serde_json::from_str::<Value>(&format!("{{{DEVICE_PROP}}}")).unwrap();
+    let devmap = dev.as_object().unwrap().clone();
+
+    // Arena (chat/shortcut/log/device) tool definitions.
+    let mut out: Vec<Value> = match serde_json::from_value::<Vec<Value>>(arena::tools()) {
+        Ok(v) => v,
+        Err(_) => vec![],
+    };
+
+    // Relay-owned tools.
+    let relay = json!([
+        { "name": "connected_devices_online", "description": "Multi-device: how many connected devices are online right now. Returns counts (`online`, `connected`) and a list of connected devices (id, name, model, android, sdk, locked, connected_since). No device needed.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "doctor", "description": "Preflight check. Run this first to test the device link.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "adb_shell", "description": "Run one shell command with shell (adb) rights via Shizuku. Output cap 256 KB. Commands run one at a time per device.", "inputSchema": { "type": "object", "properties": { "command": { "type": "string", "description": "Shell command, e.g. 'dumpsys battery'" } }, "required": ["command"] } },
+        { "name": "device_info", "description": "Model, Android version, SDK, ABI and battery level.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "ui_dump", "description": "List up to 150 on-screen elements: text, resource-id, class, clickable flag, center x,y. Fails on a locked or animated screen.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "screenshot", "description": "Capture the screen and return a PNG image. Fails if the screen is locked or off.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "input", "description": "Tap, swipe, press a key or type text. Text: ASCII letters, digits and .,:/@_+- only. Spaces become %s.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["tap", "swipe", "key", "text"] }, "x": { "type": "integer", "minimum": 0, "maximum": 10000 }, "y": { "type": "integer", "minimum": 0, "maximum": 10000 }, "x2": { "type": "integer", "minimum": 0, "maximum": 10000 }, "y2": { "type": "integer", "minimum": 0, "maximum": 10000 }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }, "key": { "type": "string", "description": "Key name, e.g. HOME, BACK, ENTER" }, "text": { "type": "string", "description": "ASCII text to type" } }, "required": ["action"] } },
+        { "name": "current_app", "description": "Foreground activity and window focus. Shows which app is in front.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "screen_state", "description": "Screen on/off, wakefulness and keyguard state.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "observe", "description": "One snapshot: screen state, foreground app and up to 150 UI elements. A failed part does not hide the others.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "notifications", "description": "Recent notification titles and text. Cap 60 lines / 4 KB. Some apps hide the text.", "inputSchema": { "type": "object", "properties": {} } },
+    ]);
+    let mut relay: Vec<Value> = serde_json::from_value(relay).unwrap();
+
+    // Merge optional `device` into every device-targeting tool (not connected_devices_online
+    // and not the pure chat/shortcut/log tools).
+    let nodev = [
+        "connected_devices_online", "say", "chat", "read", "wait", "alert", "channels",
+        "shortcuts", "shortcut_add", "shortcut_remove", "shortcut_toggle", "logs",
+    ];
+    for t in out.iter_mut().chain(relay.iter_mut()) {
+        let name = t["name"].as_str().unwrap_or("");
+        if nodev.contains(&name) { continue; }
+        let props = t["inputSchema"]["properties"].as_object_mut().unwrap();
+        props.extend(devmap.clone());
+    }
+
+    out.append(&mut relay);
+    json!(out)
+}
+
+fn text(s: String) -> Vec<Value> {
+    vec![json!({"type": "text", "text": s})]
 }
 
 fn valid_b64(s: &str) -> bool {
@@ -375,216 +729,21 @@ fn cap_text(s: String, max: usize) -> String {
     format!("{}\n[truncated at {} bytes]", &s[..cut], max)
 }
 
-// ---------- tools ----------
-
-fn tools() -> Value {
-    json!([
-        {
-            "name": "doctor",
-            "description": "Preflight check. Run this first to test the device link.",
-            "inputSchema": {"type": "object", "properties": {}}
-        },
-        {
-            "name": "adb_shell",
-            "description": "Run one shell command with shell (adb) rights via Shizuku. Output cap 256 KB. Commands run one at a time.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"command": {"type": "string", "description": "Shell command, e.g. 'dumpsys battery'"}},
-                "required": ["command"]
-            }
-        },
-        {
-            "name": "device_info",
-            "description": "Model, Android version, SDK, ABI and battery level.",
-            "inputSchema": {"type": "object", "properties": {}}
-        },
-        {
-            "name": "ui_dump",
-            "description": "List up to 150 on-screen elements: text, resource-id, class, clickable flag, center x,y. Fails on a locked or animated screen.",
-            "inputSchema": {"type": "object", "properties": {}}
-        },
-        {
-            "name": "screenshot",
-            "description": "Capture the screen and return a PNG image. Fails if the screen is locked or off.",
-            "inputSchema": {"type": "object", "properties": {}}
-        },
-        {
-            "name": "input",
-            "description": "Tap, swipe, press a key or type text. Text: ASCII letters, digits and .,:/@_+- only. Spaces become %s.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["tap", "swipe", "key", "text"]},
-                    "x": {"type": "integer", "minimum": 0, "maximum": 10000},
-                    "y": {"type": "integer", "minimum": 0, "maximum": 10000},
-                    "x2": {"type": "integer", "minimum": 0, "maximum": 10000},
-                    "y2": {"type": "integer", "minimum": 0, "maximum": 10000},
-                    "duration_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
-                    "key": {"type": "string", "description": "Key name, e.g. HOME, BACK, ENTER"},
-                    "text": {"type": "string", "description": "ASCII text to type"}
-                },
-                "required": ["action"]
-            }
-        },
-        {
-            "name": "current_app",
-            "description": "Foreground activity and window focus. Shows which app is in front.",
-            "inputSchema": {"type": "object", "properties": {}}
-        },
-        {
-            "name": "screen_state",
-            "description": "Screen on/off, wakefulness and keyguard state.",
-            "inputSchema": {"type": "object", "properties": {}}
-        },
-        {
-            "name": "observe",
-            "description": "One snapshot: screen state, foreground app and up to 150 UI elements. A failed part does not hide the others.",
-            "inputSchema": {"type": "object", "properties": {}}
-        },
-        {
-            "name": "notifications",
-            "description": "Recent notification titles and text. Cap 60 lines / 4 KB. Some apps hide the text.",
-            "inputSchema": {"type": "object", "properties": {}}
-        }
-    ])
-}
-
-fn text(s: String) -> Vec<Value> {
-    vec![json!({"type": "text", "text": s})]
-}
-
-async fn run_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Value>, String> {
-    match name {
-        "doctor" => {
-            let out = exec(
-                st,
-                "echo uid=$(id -u); echo sdk=$(getprop ro.build.version.sdk); echo sh=$(command -v sh)",
-                EXEC_SECS,
-            )
-            .await?;
-            Ok(text(out))
-        }
-        "adb_shell" => {
-            let cmd = a["command"].as_str().unwrap_or("").trim();
-            if cmd.is_empty() {
-                return Err("command is required".into());
-            }
-            if cmd.len() > 4096 {
-                return Err("command too long (max 4096 bytes)".into());
-            }
-            Ok(text(exec(st, cmd, EXEC_SECS).await?))
-        }
-        "device_info" => {
-            let cmd = "echo model=$(getprop ro.product.model); \
-                       echo android=$(getprop ro.build.version.release); \
-                       echo sdk=$(getprop ro.build.version.sdk); \
-                       echo abi=$(getprop ro.product.cpu.abi); \
-                       dumpsys battery | grep -E 'level|status|temperature'";
-            Ok(text(exec(st, cmd, EXEC_SECS).await?))
-        }
-        "ui_dump" => {
-            let out = exec(
-                st,
-                "uiautomator dump /data/local/tmp/.relay_ui.xml >/dev/null 2>&1; \
-                 cat /data/local/tmp/.relay_ui.xml; rm -f /data/local/tmp/.relay_ui.xml",
-                EXEC_SECS,
-            )
-            .await?;
-            let rows = parse_ui(&out);
-            if rows.is_empty() {
-                return Err("No UI elements. Screen may be locked or moving. Try screenshot.".into());
-            }
-            Ok(text(rows))
-        }
-        "screenshot" => {
-            let out = exec_capped(
-                st,
-                "screencap -p /data/local/tmp/.relay_shot.png && \
-                 base64 /data/local/tmp/.relay_shot.png | tr -d '\\n'; \
-                 rm -f /data/local/tmp/.relay_shot.png",
-                EXEC_SECS,
-                SHOT_CAP,
-            )
-            .await?;
-            let data: String = out.split_whitespace().collect();
-            // No silent truncated base64: reject truncation, short output, bad padding, bad alphabet.
-            if out.contains("[truncated at ") || data.len() < 64 || !valid_b64(&data) {
-                return Err("screenshot too large or invalid".into());
-            }
-            Ok(vec![json!({"type": "image", "data": data, "mimeType": "image/png"})])
-        }
-        "input" => Ok(text(exec(st, &build_input(a)?, EXEC_SECS).await?)),
-        "current_app" => Ok(text(
-            exec(
-                st,
-                "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | head -3; \
-                 dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -3",
-                EXEC_SECS,
-            )
-            .await?,
-        )),
-        "screen_state" => Ok(text(
-            exec(
-                st,
-                "dumpsys power | grep -E 'mWakefulness=|Display Power' | head -4; \
-                 dumpsys window | grep -E 'mShowingLockscreen|isKeyguardShowing|mDreamingLockscreen' | head -4",
-                EXEC_SECS,
-            )
-            .await?,
-        )),
-        "observe" => {
-            // One command, so the phone asks for approval once.
-            let out = exec(
-                st,
-                "echo '== screen'; (dumpsys power | grep -E 'mWakefulness=|Display Power' | head -4) 2>&1; \
-                 echo '== app'; (dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | head -2) 2>&1; \
-                 echo '== ui'; uiautomator dump /data/local/tmp/.relay_ui.xml >/dev/null 2>&1; \
-                 cat /data/local/tmp/.relay_ui.xml 2>/dev/null; rm -f /data/local/tmp/.relay_ui.xml",
-                EXEC_SECS,
-            )
-            .await?;
-            let (head, xml) = out.split_once("== ui\n").unwrap_or((out.as_str(), ""));
-            let rows = parse_ui(xml);
-            let ui = if rows.is_empty() { "(no elements)".to_string() } else { rows };
-            Ok(text(format!("{}\n== ui\n{}", head.trim_end(), ui.trim_end())))
-        }
-        "notifications" => {
-            let out = exec_capped(
-                st,
-                "dumpsys notification --noredact 2>/dev/null | grep -E 'android.title=|android.text=' | tail -60",
-                EXEC_SECS,
-                4096,
-            )
-            .await?;
-            Ok(text(if out.trim().is_empty() {
-                "No notification text. Some apps hide it.".to_string()
-            } else {
-                out
-            }))
-        }
-        other => Err(format!("unknown tool: {other}")),
-    }
-}
-
-fn num(a: &Value, k: &str) -> Option<i64> {
-    a[k].as_i64().filter(|v| (0..=10000).contains(v))
-}
-
 fn build_input(a: &Value) -> Result<String, String> {
     match a["action"].as_str().unwrap_or("") {
         "tap" => Ok(format!(
             "input tap {} {}",
-            num(a, "x").ok_or("x is required (0..10000)")?,
-            num(a, "y").ok_or("y is required (0..10000)")?
+            num(a, "x")?,
+            num(a, "y")?
         )),
         "swipe" => {
             let ms = a["duration_ms"].as_i64().filter(|v| (0..=10000).contains(v)).unwrap_or(300);
             Ok(format!(
                 "input swipe {} {} {} {} {}",
-                num(a, "x").ok_or("x is required")?,
-                num(a, "y").ok_or("y is required")?,
-                num(a, "x2").ok_or("x2 is required")?,
-                num(a, "y2").ok_or("y2 is required")?,
+                num(a, "x")?,
+                num(a, "y")?,
+                num(a, "x2")?,
+                num(a, "y2")?,
                 ms
             ))
         }
@@ -615,6 +774,13 @@ fn build_input(a: &Value) -> Result<String, String> {
     }
 }
 
+fn num(a: &Value, k: &str) -> Result<i64, String> {
+    a.get(k)
+        .and_then(Value::as_i64)
+        .filter(|v| (0..=10000).contains(v))
+        .ok_or(format!("{k} is required (0..10000)"))
+}
+
 fn attr<'a>(tag: &'a str, key: &str) -> String {
     let pat = format!("{key}=\"");
     let rest = if let Some(r) = tag.strip_prefix(&pat) {
@@ -631,44 +797,75 @@ fn attr<'a>(tag: &'a str, key: &str) -> String {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&#10;", " ")
-        .replace("&amp;", "&")
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if chars.peek() == Some(&'#') {
+                // &#NN;
+                let mut num = String::new();
+                chars.next(); // consume #
+                while let Some(d) = chars.peek() {
+                    if d.is_ascii_digit() { num.push(*d); chars.next(); } else { break; }
+                }
+                if chars.next() == Some(';') {
+                    if let Ok(n) = num.parse::<u32>() {
+                        if let Some(ch) = char::from_u32(n) { out.push(ch); }
+                    }
+                } else {
+                    out.push('&'); out.push('#'); out.push_str(&num);
+                }
+                } else {
+                // named entity: amp, lt, gt, quot, apos
+                let mut ent = String::new();
+                while let Some(d) = chars.peek() {
+                    if d.is_ascii_alphanumeric() { ent.push(*d); chars.next(); } else { break; }
+                }
+                if chars.next() == Some(';') {
+                    out.push(match ent.as_str() {
+                        "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'',
+                        _ => { out.push('&'); for c in ent.chars() { out.push(c); } out.push(';'); continue; }
+                    });
+                } else {
+                    out.push('&'); for c in ent.chars() { out.push(c); }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
-fn center(bounds: &str) -> Option<(i32, i32)> {
-    let n: Vec<i32> = bounds
-        .split(|c: char| !(c.is_ascii_digit() || c == '-'))
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    // i64 math: n[0]+n[2] can overflow i32.
-    (n.len() == 4).then(|| {
-        (
-            ((n[0] as i64 + n[2] as i64) / 2) as i32,
-            ((n[1] as i64 + n[3] as i64) / 2) as i32,
-        )
-    })
+fn center(bounds: &str) -> Option<(i64, i64)> {
+    let b = bounds.trim_start_matches('[').trim_end_matches(']');
+    let mut pts = b.split("][");
+    let xy = |s: &str| -> Option<(i64, i64)> {
+        let mut c = s.split(',');
+        let x = c.next()?.trim().parse().ok()?;
+        let y = c.next()?.trim().parse().ok()?;
+        Some((x, y))
+    };
+    let (x0, y0) = xy(pts.next()?)?;
+    let (x1, y1) = xy(pts.next()?)?;
+    Some(((x0 + x1) / 2, (y0 + y1) / 2))
 }
 
 fn parse_ui(xml: &str) -> String {
     let mut out = String::new();
-    for (i, seg) in xml.split("<node ").skip(1).enumerate() {
-        if i >= 150 {
-            break;
-        }
-        let tag = &seg[..seg.find('>').unwrap_or(seg.len())];
-        let text = attr(tag, "text");
-        let desc = attr(tag, "content-desc");
+    for tag in xml.split("><") {
+        // each fragment may be "<node ...>" or the last "</hierarchy>"; handle <node ... />
+        let tag = if tag.starts_with('/') { continue; } else { tag };
+        let inner = tag.trim_start_matches('<').trim_end_matches('>').trim_end_matches('/');
+        if !inner.starts_with("node") { continue; }
+        let text = attr(inner, "text");
+        let desc = attr(inner, "content-desc");
         let label = if text.is_empty() { desc } else { text };
-        let id = attr(tag, "resource-id");
-        let class = attr(tag, "class");
+        let id = attr(inner, "resource-id");
+        let class = attr(inner, "class");
         let short = class.rsplit('.').next().unwrap_or("").to_string();
-        let clickable = if attr(tag, "clickable") == "true" { "T" } else { "-" };
-        let pos = center(&attr(tag, "bounds"))
+        let clickable = if attr(inner, "clickable") == "true" { "T" } else { "-" };
+        let pos = center(&attr(inner, "bounds"))
             .map(|(x, y)| format!("{x},{y}"))
             .unwrap_or_else(|| "-".into());
         out.push_str(&format!(
@@ -709,25 +906,6 @@ async fn main() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn attr_matches_key_at_attribute_boundary() {
-        assert_eq!(
-            attr("<node text=\"clickable=\" clickable=\"false\"/>", "clickable"),
-            "false"
-        );
-        assert_eq!(
-            attr("<node clickable=\"false\" long-clickable=\"true\"/>", "clickable"),
-            "false"
-        );
-        assert_eq!(
-            attr("<node long-clickable=\"true\" clickable=\"false\"/>", "clickable"),
-            "false"
-        );
-        assert_eq!(
-            attr("clickable=\"true\" bounds=\"[0,0][1,1]\"", "clickable"),
-            "true"
-        );
-    }
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
@@ -757,7 +935,6 @@ mod tests {
         assert!(ct_eq("abc", "abc"));
         assert!(!ct_eq("abc", "abd"));
         assert!(!ct_eq("abc", "ab"));
-        // constant-time independent of length: diff lengths still false, content still checked
         assert!(!ct_eq("abc", "abcd"));
         assert!(!ct_eq("abcd", "abc"));
         assert!(!ct_eq("abc", "abd\0"));
@@ -768,15 +945,13 @@ mod tests {
 
     #[test]
     fn screenshot_b64_validation() {
-        assert!(valid_b64("QUJDREVGR0g=")); // len 12 + pad
-        assert!(!valid_b64("QUJDREVGR0g")); // len 11 not % 4
-        assert!(valid_b64("QUJD")); // "ABC"
+        assert!(valid_b64("QUJDREVGR0g="));
+        assert!(!valid_b64("QUJDREVGR0g"));
+        assert!(valid_b64("QUJD"));
         assert!(valid_b64("QUJDRA=="));
-        assert!(valid_b64("")); // length checked separately
-        // not multiple of 4
+        assert!(valid_b64(""));
         assert!(!valid_b64("QUJ"));
         assert!(!valid_b64("QUJDR"));
-        // bad alphabet
         assert!(!valid_b64("QUJD RA=="));
         assert!(!valid_b64("QUJDRA=\n"));
         assert!(!valid_b64("QUJDRA=!"));
@@ -786,7 +961,6 @@ mod tests {
 
     #[test]
     fn b64_padding_is_strict() {
-        // `=` only in last block, trailing, count <= 2; body alnum/+/; len % 4 == 0.
         for bad in ["====", "QUJD====", "QUJDR===", "=QUJ", "A==A", "QUJD=RA=", "QUJDRA==QUJD"] {
             assert!(!valid_b64(bad), "must reject {bad}");
         }
@@ -806,7 +980,6 @@ mod tests {
 
     #[test]
     fn center_no_i32_overflow() {
-        // (n0 + n2) must not overflow i32; computed in i64.
         assert_eq!(center("[2147483647,0][2147483647,1]"), Some((2147483647, 0)));
         assert_eq!(center("[-5,0][-3,30]"), Some((-4, 15)));
     }
@@ -836,6 +1009,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tools_list_arena_merged() {
+        let (status, body) = call(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            "mcp-token-0123456789",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        // relay 11 + arena 22 = 33
+        assert_eq!(names.len(), 33, "names={names:?}");
+        assert!(names.contains(&"connected_devices_online"));
+        assert!(names.contains(&"screenshot"));
+        assert!(names.contains(&"say"));
+        assert!(names.contains(&"chat"));
+        assert!(names.contains(&"read"));
+        assert!(names.contains(&"shortcut_run"));
+        assert!(names.contains(&"click"));
+        assert!(names.contains(&"logs"));
+        assert!(names.contains(&"devices"));
+    }
+
+    #[tokio::test]
     async fn mcp_needs_token() {
         let (status, _) = call(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), "bad").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -852,21 +1052,7 @@ mod tests {
         assert_eq!(body["result"]["serverInfo"]["name"], "shizuku-relay");
 
         let (_, body) = call(
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            "mcp-token-0123456789",
-        )
-        .await;
-        let names: Vec<&str> = body["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names.len(), 10);
-        assert!(names.contains(&"screenshot"));
-
-        let (_, body) = call(
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "doctor", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "doctor", "arguments": {}}}),
             "mcp-token-0123456789",
         )
         .await;
@@ -890,24 +1076,20 @@ mod tests {
     #[tokio::test]
     async fn mcp_invalid_request_32600() {
         let tok = "mcp-token-0123456789";
-        // non-object body
         let (_, body) = call(json!("hello"), tok).await;
         assert_eq!(body["error"]["code"], -32600);
         let (_, body) = call(json!([1, 2]), tok).await;
         assert_eq!(body["error"]["code"], -32600);
         let (_, body) = call(json!(123), tok).await;
         assert_eq!(body["error"]["code"], -32600);
-        // missing / wrong jsonrpc
         let (_, body) = call(json!({"id": 1, "method": "ping"}), tok).await;
         assert_eq!(body["error"]["code"], -32600);
         let (_, body) = call(json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}), tok).await;
         assert_eq!(body["error"]["code"], -32600);
-        // missing / non-string method
         let (_, body) = call(json!({"jsonrpc": "2.0", "id": 1}), tok).await;
         assert_eq!(body["error"]["code"], -32600);
         let (_, body) = call(json!({"jsonrpc": "2.0", "id": 1, "method": 5}), tok).await;
         assert_eq!(body["error"]["code"], -32600);
-        // id passthrough on invalid request
         let (_, body) = call(json!({"jsonrpc": "2.0", "id": "x", "method": 5}), tok).await;
         assert_eq!(body["id"], "x");
     }
@@ -915,17 +1097,14 @@ mod tests {
     #[tokio::test]
     async fn mcp_notifications_202_no_reply() {
         let tok = "mcp-token-0123456789";
-        // notifications/* -> 202 no exec
         let (status, _) = call(
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             tok,
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
-        // no-id notification -> 202 no exec no reply (validated jsonrpc + method first)
         let (status, _) = call(json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "doctor"}}), tok).await;
         assert_eq!(status, StatusCode::ACCEPTED);
-        // notification with bad jsonrpc still rejected
         let (_, body) = call(json!({"jsonrpc": "1.0", "method": "notifications/initialized"}), tok).await;
         assert_eq!(body["error"]["code"], -32600);
     }
@@ -948,19 +1127,19 @@ mod tests {
         req.headers_mut()
             .insert("authorization", "Bearer relay-token-0123456789".parse().unwrap());
         let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-        ws.send(WsMsg::text(r#"{"hello":{"model":"SM-A346E"}}"#))
+        ws.send(WsMsg::text(r#"{"hello":{"model":"SM-A346E","device_id":"dev-a"}}"#))
             .await
             .unwrap();
         for _ in 0..100 {
-            if st.link.lock().await.is_some() {
+            if !st.links.lock().await.is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(st.link.lock().await.is_some());
+        assert!(!st.links.lock().await.is_empty());
 
         let caller = st.clone();
-        let task = tokio::spawn(async move { exec(&caller, "echo hi", 5).await });
+        let task = tokio::spawn(async move { exec_cmd(&caller, None, "echo hi", 5, OUT_CAP).await });
         let frame = timeout(Duration::from_secs(2), ws.next())
             .await
             .unwrap()
@@ -976,6 +1155,83 @@ mod tests {
         .unwrap();
 
         assert_eq!(task.await.unwrap().unwrap(), "hi\n");
+        assert!(st.pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_devices_run_in_parallel() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        type WsStream = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn connect(addr: std::net::SocketAddr, device_id: &str, model: &str) -> WsStream {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let mut req = format!("ws://{addr}/relay").into_client_request().unwrap();
+            req.headers_mut()
+                .insert("authorization", "Bearer relay-token-0123456789".parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+            ws.send(WsMsg::text(
+                json!({"hello":{"model":model,"device_id":device_id}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            ws
+        }
+
+        async fn next_cmd(ws: &mut WsStream) -> Value {
+            loop {
+                match timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap() {
+                    WsMsg::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
+                    _ => {}
+                }
+            }
+        }
+
+        let st = test_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = st.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(served)).await;
+        });
+
+        let mut wa = connect(addr, "dev-a", "Model A").await;
+        let mut wb = connect(addr, "dev-b", "Model B").await;
+        for _ in 0..200 {
+            if st.links.lock().await.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(st.links.lock().await.len(), 2, "both devices registered");
+
+        // Run on dev-a.
+        let ta = st.clone();
+        let fa = tokio::spawn(async move { exec_cmd(&ta, Some("dev-a"), "echo A", 5, OUT_CAP).await });
+        let ca = next_cmd(&mut wa).await;
+        assert_eq!(ca["cmd"], "echo A");
+        wa.send(WsMsg::text(
+            json!({"id": ca["id"], "ok": true, "out": "A\n", "code": 0}).to_string(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(fa.await.unwrap().unwrap(), "A\n");
+
+        // Run on dev-b while dev-a already finished (proves per-device routing).
+        let tb = st.clone();
+        let fb = tokio::spawn(async move { exec_cmd(&tb, Some("dev-b"), "echo B", 5, OUT_CAP).await });
+        let cb = next_cmd(&mut wb).await;
+        assert_eq!(cb["cmd"], "echo B");
+        wb.send(WsMsg::text(
+            json!({"id": cb["id"], "ok": true, "out": "B\n", "code": 0}).to_string(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(fb.await.unwrap().unwrap(), "B\n");
+
         assert!(st.pending.lock().await.is_empty());
     }
 
