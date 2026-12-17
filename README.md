@@ -107,6 +107,28 @@ URL, and set the Bearer header.
 Then ask the model: *"Run doctor."* You should get a UID and an SDK number from
 the phone.
 
+### Gemini custom Connected Apps
+
+Gemini cannot send a static Bearer header. The relay now exposes OAuth 2.1
+discovery, Dynamic Client Registration, PKCE, refresh, and revocation:
+
+- `/.well-known/oauth-protected-resource` (also `/.well-known/oauth-protected-resource/mcp`)
+- `/.well-known/oauth-authorization-server`
+- `/register`, `/authorize`, `/token`, `/revoke`
+
+Setup:
+
+1. Deploy the relay on public HTTPS (Render).
+2. In the Gemini web app, open **Settings > Connected Apps > Custom apps** and
+   add `https://<your-service>.onrender.com/mcp`.
+3. The browser opens the relay consent page. Enter `MCP_HTTP_TOKEN` and approve.
+4. In chat, mention the connected app (`@...`) and ask it to *"Run doctor."*
+
+Tokens are stored in memory only. A Render sleep, restart, or redeploy drops
+clients and tokens, so Gemini must be linked again. Dynamic registration only
+accepts Google OAuth redirect URLs (`oauth-redirect*.googleusercontent.com/r/*`
+or `/a/*`) and localhost for local testing.
+
 ## 4. Check by hand
 
 ```
@@ -121,8 +143,9 @@ curl -s https://<service>.onrender.com/mcp \
 
 ## Rules that the code enforces
 
-- MCP calls need `MCP_HTTP_TOKEN`. The device link needs `RELAY_TOKEN`. Token
-  compare has no early exit.
+- MCP calls need `MCP_HTTP_TOKEN` or a live OAuth access token. OAuth consent
+  asks for `MCP_HTTP_TOKEN`; PKCE is S256 only and refresh tokens are not
+  rotated. The device link needs `RELAY_TOKEN`. Token compare has no early exit.
 - One command runs at a time. The relay waits up to 75 s (30 s approval + 30 s shell), then fails.
 - Output cap: 256 KB. Screenshot cap: 8 MB. Command cap: 4096 bytes.
 - `input text` accepts ASCII letters, digits and `.,:/@_+-` only. Spaces become

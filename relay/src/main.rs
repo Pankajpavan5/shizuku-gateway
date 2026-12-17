@@ -30,6 +30,7 @@ use tokio::{
 };
 
 mod arena;
+mod oauth;
 use arena::{record_exec, run_tool as arena_run_tool, tools as arena_tools};
 
 const OUT_CAP: usize = 256 * 1024;
@@ -46,6 +47,7 @@ struct App {
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     seq: Arc<AtomicU64>,
     arena: Arc<Mutex<arena::ArenaState>>,
+    oauth: Arc<Mutex<oauth::OAuthState>>,
 }
 
 enum Out {
@@ -86,6 +88,7 @@ fn state(mcp: &str, relay: &str) -> App {
         pending: Arc::new(Mutex::new(HashMap::new())),
         seq: Arc::new(AtomicU64::new(1)),
         arena: Arc::new(Mutex::new(arena::ArenaState::new())),
+        oauth: Arc::new(Mutex::new(oauth::OAuthState::new())),
     }
 }
 
@@ -190,19 +193,50 @@ fn router(st: App) -> Router {
         // Static page carries no data; it stays open so a browser can render the token field.
         // The /devices JSON it calls remains token-gated.
         .route("/devices.html", get(devices_page))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth::protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::authorization_server_metadata),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(oauth::authorization_server_metadata),
+        )
+        .route("/register", post(oauth::register))
+        .route(
+            "/authorize",
+            get(oauth::authorize_page).post(oauth::authorize_submit),
+        )
+        .route("/token", post(oauth::token))
+        .route("/revoke", post(oauth::revoke))
         .with_state(st)
 }
 
 async fn mcp_gate(
     State(st): State<App>,
-    headers: HeaderMap,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if bearer(&headers).is_some_and(|t| ct_eq(t, &st.mcp_token)) {
+    if oauth::is_mcp_authorized(&st, req.headers()).await {
         next.run(req).await
     } else {
-        (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+        let base = oauth::public_base(req.headers());
+        let challenge = format!(
+            "Bearer realm=\"shizuku-relay\", resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+        );
+        let mut res = (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        if let Ok(value) = axum::http::HeaderValue::from_str(&challenge) {
+            res.headers_mut()
+                .insert(axum::http::header::WWW_AUTHENTICATE, value);
+        }
+        res
     }
 }
 
@@ -220,13 +254,13 @@ async fn relay_gate(
     }
 }
 
-fn bearer(h: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(h: &HeaderMap) -> Option<&str> {
     h.get(AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::trim)
 }
 
 // Compare without an early exit, so timing does not leak the token prefix.
 // Constant-time independent of length: iterate max(len), pad zeros, fold length mismatch in.
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let n = a.len().max(b.len());
     let mut acc = (a.len() != b.len()) as u8;
@@ -240,8 +274,9 @@ fn ct_eq(a: &str, b: &str) -> bool {
 
 async fn root() -> impl IntoResponse {
     concat!(
-        "shizuku-relay 0.3.0\n",
-        "mcp: POST /mcp (Bearer)\n",
+        "shizuku-relay 0.4.0\n",
+        "mcp: POST /mcp (Bearer or OAuth access token)\n",
+        "oauth: /.well-known/oauth-authorization-server, /register, /authorize, /token, /revoke\n",
         "relay: GET /relay (Bearer)\n",
         "devices: GET /devices (Bearer)\n",
         "devices page: GET /devices.html\n",
@@ -266,7 +301,7 @@ async fn devices_page() -> impl IntoResponse {
     )
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -334,9 +369,6 @@ fn pick_device(links: &HashMap<String, Link>, want: Option<&str>) -> Result<Stri
 }
 
 async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Response {
-    if !bearer(&headers).is_some_and(|t| ct_eq(t, &st.mcp_token)) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
     let req: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid json").into_response(),
@@ -363,7 +395,8 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "shizuku-relay", "version": "0.3.0"}
+            "serverInfo": {"name": "shizuku-relay", "version": "0.4.0"},
+            "instructions": "Android device control via Shizuku. Run doctor first to check the device link. Tools execute shell commands and UI actions on the connected phone; commands may need approval in the phone app."
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
@@ -1399,5 +1432,536 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn send_req(
+        st: &App,
+        req: Request<Body>,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let res = router(st.clone()).oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    async fn get_req(st: &App, path: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+        send_req(
+            st,
+            Request::get(path)
+                .header("host", "gateway.test")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    fn form_body(fields: &[(&str, &str)]) -> String {
+        let mut s = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in fields {
+            s.append_pair(k, v);
+        }
+        s.finish()
+    }
+
+    async fn post_form(
+        st: &App,
+        path: &str,
+        fields: &[(&str, &str)],
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        send_req(
+            st,
+            Request::post(path)
+                .header("host", "gateway.test")
+                .header("x-forwarded-proto", "https")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form_body(fields)))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn post_json_req(
+        st: &App,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        send_req(
+            st,
+            Request::post(path)
+                .header("host", "gateway.test")
+                .header("x-forwarded-proto", "https")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn mcp_req(
+        st: &App,
+        body: Value,
+        token: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        send_req(
+            st,
+            Request::post("/mcp")
+                .header("host", "gateway.test")
+                .header("x-forwarded-proto", "https")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn register_client(
+        st: &App,
+        name: &str,
+        redirect_uri: &str,
+        auth_method: &str,
+    ) -> (StatusCode, Value, String) {
+        let (status, _, text) = post_json_req(
+            st,
+            "/register",
+            json!({
+                "client_name": name,
+                "redirect_uris": [redirect_uri],
+                "token_endpoint_auth_method": auth_method,
+            }),
+        )
+        .await;
+        let v = serde_json::from_str(&text).unwrap_or(Value::Null);
+        (status, v, text)
+    }
+
+    fn code_from_location(headers: &axum::http::HeaderMap) -> (String, String) {
+        let loc = headers
+            .get("location")
+            .expect("location header")
+            .to_str()
+            .unwrap();
+        let query = loc.split_once('?').expect("query in redirect").1;
+        let mut code = None;
+        let mut state = None;
+        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        (code.expect("code"), state.unwrap_or_default())
+    }
+
+    const TEST_REDIRECT: &str = "https://oauth-redirect.googleusercontent.com/r/test";
+    const PKCE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const PKCE_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    async fn authorize_code(
+        st: &App,
+        client_id: &str,
+        password: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        post_form(
+            st,
+            "/authorize",
+            &[
+                ("response_type", "code"),
+                ("client_id", client_id),
+                ("redirect_uri", TEST_REDIRECT),
+                ("code_challenge", PKCE_CHALLENGE),
+                ("code_challenge_method", "S256"),
+                ("scope", "mcp"),
+                ("state", "state-123"),
+                ("password", password),
+            ],
+        )
+        .await
+    }
+
+    async fn oauth_token(
+        st: &App,
+        client_id: &str,
+    ) -> (String, Value) {
+        let (status, headers, _) = authorize_code(st, client_id, "mcp-token-0123456789").await;
+        assert_eq!(status, StatusCode::FOUND);
+        let (code, _) = code_from_location(&headers);
+        let (status, headers, text) = post_form(
+            st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", client_id),
+                ("code_verifier", PKCE_VERIFIER),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(
+            headers
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let v: Value = serde_json::from_str(&text).unwrap();
+        (
+            v["access_token"].as_str().unwrap().to_string(),
+            v,
+        )
+    }
+
+    #[tokio::test]
+    async fn oauth_discovery_and_mcp_challenge() {
+        let st = test_state();
+        let (status, _, body) = get_req(&st, "/.well-known/oauth-protected-resource").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["resource"], "https://gateway.test/mcp");
+        assert_eq!(v["authorization_servers"][0], "https://gateway.test");
+        assert_eq!(v["bearer_methods_supported"][0], "header");
+
+        let (status, _, body) = get_req(&st, "/.well-known/oauth-protected-resource/mcp").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["resource"], "https://gateway.test/mcp");
+
+        let (status, _, body) =
+            get_req(&st, "/.well-known/oauth-authorization-server").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["issuer"], "https://gateway.test");
+        assert_eq!(v["authorization_endpoint"], "https://gateway.test/authorize");
+        assert_eq!(v["token_endpoint"], "https://gateway.test/token");
+        assert_eq!(v["registration_endpoint"], "https://gateway.test/register");
+        assert!(v["response_types_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("code")));
+        assert!(v["grant_types_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("refresh_token")));
+        assert!(v["code_challenge_methods_supported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("S256")));
+
+        let (status, headers, _) = send_req(
+            &st,
+            Request::post("/mcp")
+                .header("host", "gateway.test")
+                .header("x-forwarded-proto", "https")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let www = headers
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            www.contains(
+                "resource_metadata=\"https://gateway.test/.well-known/oauth-protected-resource\""
+            ),
+            "{www}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_register_restricts_redirect_uris() {
+        let st = test_state();
+        let (status, v, text) =
+            register_client(&st, "Gemini", "https://evil.example/cb", "none").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert_eq!(v["error"], "invalid_redirect_uri");
+
+        let (status, _, text) =
+            register_client(&st, "Local", "http://localhost:6274/oauth/callback", "none").await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let (status, _, text) =
+            register_client(&st, "Google", TEST_REDIRECT, "none").await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+    }
+
+    #[tokio::test]
+    async fn oauth_consent_page_escapes_client_name() {
+        let st = test_state();
+        let (status, v, _) =
+            register_client(&st, "<script>alert(1)</script>", TEST_REDIRECT, "none").await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = v["client_id"].as_str().unwrap();
+        let path = format!(
+            "/authorize?response_type=code&client_id={id}&redirect_uri={}&code_challenge={PKCE_CHALLENGE}&code_challenge_method=S256&scope=mcp&state=abc",
+            form_urlencoded::byte_serialize(TEST_REDIRECT.as_bytes()).collect::<String>()
+        );
+        let (status, _, html) = get_req(&st, &path).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{html}");
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("method=\"post\""));
+    }
+
+    #[tokio::test]
+    async fn oauth_authorize_requires_password_and_pkce() {
+        let st = test_state();
+        let (_, v, _) = register_client(&st, "Gemini", TEST_REDIRECT, "none").await;
+        let id = v["client_id"].as_str().unwrap();
+
+        let (status, headers, _) = authorize_code(&st, id, "wrong").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(headers.get("location").is_none());
+
+        let (status, headers, _) = post_form(
+            &st,
+            "/authorize",
+            &[
+                ("response_type", "code"),
+                ("client_id", id),
+                ("redirect_uri", TEST_REDIRECT),
+                ("code_challenge", PKCE_CHALLENGE),
+                ("code_challenge_method", "plain"),
+                ("password", "mcp-token-0123456789"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(headers.get("location").is_none());
+
+        let (status, headers, _) = post_form(
+            &st,
+            "/authorize",
+            &[
+                ("response_type", "code"),
+                ("client_id", id),
+                ("redirect_uri", "https://evil.example/cb"),
+                ("code_challenge", PKCE_CHALLENGE),
+                ("code_challenge_method", "S256"),
+                ("password", "mcp-token-0123456789"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(headers.get("location").is_none());
+
+        // Wrong state is echoed untouched; valid request redirects with code + state.
+        let (status, headers, _) = authorize_code(&st, id, "mcp-token-0123456789").await;
+        assert_eq!(status, StatusCode::FOUND);
+        let (_, state) = code_from_location(&headers);
+        assert_eq!(state, "state-123");
+    }
+
+    #[tokio::test]
+    async fn oauth_pkce_token_unlocks_mcp_and_code_is_one_time() {
+        let st = test_state();
+        let (_, v, _) = register_client(&st, "Gemini", TEST_REDIRECT, "none").await;
+        let id = v["client_id"].as_str().unwrap();
+        let (access, token_json) = oauth_token(&st, id).await;
+        assert_eq!(token_json["token_type"], "Bearer");
+        assert_eq!(token_json["expires_in"], 3600);
+        assert_eq!(token_json["scope"], "mcp");
+        assert!(!token_json["refresh_token"].as_str().unwrap().is_empty());
+
+        let (status, _, text) = mcp_req(
+            &st,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            &access,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(v["result"]["tools"].as_array().unwrap().len() >= 32);
+
+        let (status, headers, _) = authorize_code(&st, id, "mcp-token-0123456789").await;
+        assert_eq!(status, StatusCode::FOUND);
+        let (code, _) = code_from_location(&headers);
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", id),
+                ("code_verifier", PKCE_VERIFIER),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", id),
+                ("code_verifier", PKCE_VERIFIER),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["error"], "invalid_grant");
+    }
+
+    #[tokio::test]
+    async fn oauth_rejects_wrong_pkce_verifier() {
+        let st = test_state();
+        let (_, v, _) = register_client(&st, "Gemini", TEST_REDIRECT, "none").await;
+        let id = v["client_id"].as_str().unwrap();
+        let (status, headers, _) = authorize_code(&st, id, "mcp-token-0123456789").await;
+        assert_eq!(status, StatusCode::FOUND);
+        let (code, _) = code_from_location(&headers);
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", id),
+                ("code_verifier", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["error"], "invalid_grant");
+    }
+
+    #[tokio::test]
+    async fn oauth_confidential_client_secret_checked() {
+        let st = test_state();
+        let (status, v, text) =
+            register_client(&st, "Confidential", TEST_REDIRECT, "client_secret_post").await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let id = v["client_id"].as_str().unwrap();
+        let secret = v["client_secret"].as_str().unwrap();
+
+        let (status, headers, _) = authorize_code(&st, id, "mcp-token-0123456789").await;
+        assert_eq!(status, StatusCode::FOUND);
+        let (code, _) = code_from_location(&headers);
+
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", id),
+                ("client_secret", "wrong"),
+                ("code_verifier", PKCE_VERIFIER),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["error"], "invalid_client");
+
+        // Code was not consumed by failed client auth; retry with correct secret.
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", id),
+                ("client_secret", secret),
+                ("code_verifier", PKCE_VERIFIER),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(v["access_token"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_keeps_same_refresh_token_and_revoke_works() {
+        let st = test_state();
+        let (_, v, _) = register_client(&st, "Gemini", TEST_REDIRECT, "none").await;
+        let id = v["client_id"].as_str().unwrap();
+        let (access1, token1) = oauth_token(&st, id).await;
+        let refresh = token1["refresh_token"].as_str().unwrap();
+
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", id),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let token2: Value = serde_json::from_str(&text).unwrap();
+        let access2 = token2["access_token"].as_str().unwrap();
+        assert_ne!(access1, access2);
+        assert_eq!(token2["refresh_token"], refresh);
+
+        let (status, _, _) = mcp_req(
+            &st,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            access2,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Revoking an access token kills the whole grant (refresh + sibling access).
+        let (status, _, _) = post_form(&st, "/revoke", &[("token", access2)]).await;
+        assert_eq!(status, StatusCode::OK);
+        for tok in [access1.as_str(), access2] {
+            let (status, _, _) = mcp_req(
+                &st,
+                json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+                tok,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", id),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Revoking a refresh token also kills access tokens issued from it.
+        let (access3, token3) = oauth_token(&st, id).await;
+        let refresh3 = token3["refresh_token"].as_str().unwrap();
+        let (status, _, _) = post_form(&st, "/revoke", &[("token", refresh3)]).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = mcp_req(
+            &st,
+            json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+            &access3,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh3),
+                ("client_id", id),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
