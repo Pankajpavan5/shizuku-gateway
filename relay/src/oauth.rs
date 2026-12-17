@@ -145,7 +145,7 @@ fn html_response(status: StatusCode, html: String) -> Response {
             (CACHE_CONTROL, "no-store"),
             (
                 axum::http::header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+                "default-src 'none'; frame-ancestors 'none'",
             ),
         ],
         html,

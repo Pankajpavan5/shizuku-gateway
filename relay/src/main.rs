@@ -1700,11 +1700,19 @@ mod tests {
             "/authorize?response_type=code&client_id={id}&redirect_uri={}&code_challenge={PKCE_CHALLENGE}&code_challenge_method=S256&scope=mcp&state=abc",
             form_urlencoded::byte_serialize(TEST_REDIRECT.as_bytes()).collect::<String>()
         );
-        let (status, _, html) = get_req(&st, &path).await;
+        let (status, headers, html) = get_req(&st, &path).await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{html}");
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("method=\"post\""));
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            !csp.contains("form-action"),
+            "form-action can block the cross-origin OAuth redirect after submit: {csp}"
+        );
     }
 
     #[tokio::test]
