@@ -37,6 +37,9 @@ authorization code + PKCE. The relay currently accepts only `MCP_HTTP_TOKEN`.
   returned unchanged on refresh.
 - Authorization codes and the revocation set stay in memory. Rotating
   `MCP_HTTP_TOKEN` changes the signing key and invalidates all OAuth state.
+- Optional `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET` define a fixed client for
+  Gemini's manual Client ID/secret fields. It accepts any valid Google/localhost
+  redirect URI and validates the secret.
 
 ## Security notes
 

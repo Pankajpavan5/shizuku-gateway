@@ -30,6 +30,12 @@ pub(crate) struct OAuthState {
     key: [u8; 32],
     codes: HashMap<String, AuthCode>,
     revoked: HashMap<String, u64>,
+    static_client: Option<StaticClient>,
+}
+
+struct StaticClient {
+    client_id: String,
+    secret_hash: String,
 }
 
 #[derive(Clone)]
@@ -37,6 +43,7 @@ struct Client {
     name: String,
     redirect_uris: Vec<String>,
     secret_hash: Option<String>,
+    allow_any_redirect: bool,
 }
 
 struct AuthCode {
@@ -49,13 +56,33 @@ struct AuthCode {
 
 impl OAuthState {
     pub(crate) fn new(mcp_token: &str) -> Self {
+        let id = std::env::var("OAUTH_CLIENT_ID").ok();
+        let secret = std::env::var("OAUTH_CLIENT_SECRET").ok();
+        Self::new_with_client(mcp_token, id.as_deref(), secret.as_deref())
+    }
+
+    pub(crate) fn new_with_client(
+        mcp_token: &str,
+        client_id: Option<&str>,
+        client_secret: Option<&str>,
+    ) -> Self {
         let digest = Sha256::digest(format!("shizuku-oauth:{mcp_token}").as_bytes());
         let mut key = [0u8; 32];
         key.copy_from_slice(&digest);
+        let static_client = match (client_id, client_secret) {
+            (Some(id), Some(secret)) if !id.is_empty() && !secret.is_empty() => {
+                Some(StaticClient {
+                    client_id: id.to_string(),
+                    secret_hash: hash_secret(secret),
+                })
+            }
+            _ => None,
+        };
         Self {
             key,
             codes: HashMap::new(),
             revoked: HashMap::new(),
+            static_client,
         }
     }
 
@@ -93,6 +120,16 @@ impl OAuthState {
     }
 
     fn client(&self, client_id: &str) -> Option<Client> {
+        if let Some(static_client) = &self.static_client {
+            if ct_eq(client_id, &static_client.client_id) {
+                return Some(Client {
+                    name: "Configured OAuth client".to_string(),
+                    redirect_uris: Vec::new(),
+                    secret_hash: Some(static_client.secret_hash.clone()),
+                    allow_any_redirect: true,
+                });
+            }
+        }
         let v = self.verify(client_id)?;
         if v.get("typ").and_then(Value::as_str) != Some("client") {
             return None;
@@ -123,6 +160,7 @@ impl OAuthState {
                 .get("secret_hash")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            allow_any_redirect: false,
         })
     }
 
@@ -439,7 +477,12 @@ async fn validate_client_redirect(st: &App, req: &AuthRequest) -> Result<Client,
     let Some(client) = client else {
         return Err("invalid client_id");
     };
-    if !client.redirect_uris.iter().any(|u| u == &req.redirect_uri) {
+    let redirect_ok = if client.allow_any_redirect {
+        valid_redirect_uri(&req.redirect_uri)
+    } else {
+        client.redirect_uris.iter().any(|u| u == &req.redirect_uri)
+    };
+    if !redirect_ok {
         return Err("redirect_uri is not registered for this client");
     }
     Ok(client)

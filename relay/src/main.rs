@@ -274,7 +274,7 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
 
 async fn root() -> impl IntoResponse {
     concat!(
-        "shizuku-relay 0.4.1\n",
+        "shizuku-relay 0.4.2\n",
         "mcp: POST /mcp (Bearer or OAuth access token)\n",
         "oauth: /.well-known/oauth-authorization-server, /register, /authorize, /token, /revoke\n",
         "relay: GET /relay (Bearer)\n",
@@ -395,7 +395,7 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "shizuku-relay", "version": "0.4.1"},
+            "serverInfo": {"name": "shizuku-relay", "version": "0.4.2"},
             "instructions": "Android device control via Shizuku. Run doctor first to check the device link. Tools execute shell commands and UI actions on the connected phone; commands may need approval in the phone app."
         }),
         "ping" => json!({}),
@@ -966,6 +966,16 @@ mod tests {
 
     fn test_state() -> App {
         state("mcp-token-0123456789", "relay-token-0123456789")
+    }
+
+    fn test_state_with_oauth_client(id: &str, secret: &str) -> App {
+        let mut st = test_state();
+        st.oauth = Arc::new(Mutex::new(oauth::OAuthState::new_with_client(
+            "mcp-token-0123456789",
+            Some(id),
+            Some(secret),
+        )));
+        st
     }
 
     async fn call(body: Value, token: &str) -> (StatusCode, Value) {
@@ -1947,6 +1957,54 @@ mod tests {
             &st2,
             json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
             access2,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+
+    #[tokio::test]
+    async fn oauth_static_client_id_and_secret_work() {
+        let st = test_state_with_oauth_client("render-client", "render-secret");
+        let (status, headers, text) =
+            authorize_code(&st, "render-client", "mcp-token-0123456789").await;
+        assert_eq!(status, StatusCode::FOUND, "{text}");
+        let (code, _) = code_from_location(&headers);
+
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", "render-client"),
+                ("client_secret", "wrong"),
+                ("code_verifier", PKCE_VERIFIER),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", "render-client"),
+                ("client_secret", "render-secret"),
+                ("code_verifier", PKCE_VERIFIER),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let access = v["access_token"].as_str().unwrap();
+        let (status, _, text) = mcp_req(
+            &st,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            access,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{text}");

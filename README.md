@@ -133,6 +133,12 @@ that must not survive a restart. Dynamic registration only accepts Google OAuth
 redirect URLs (`oauth-redirect*.googleusercontent.com/r/*` or `/a/*`) and
 localhost for local testing.
 
+To use fixed credentials instead of Dynamic Client Registration, set
+`OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET` on Render, then enter the same two
+values under Gemini's **Additional settings**. The secret may be sent as
+`client_secret_post` or HTTP Basic. Redirect URIs still must be a Google OAuth
+redirect URL or localhost.
+
 ## 4. Check by hand
 
 ```
