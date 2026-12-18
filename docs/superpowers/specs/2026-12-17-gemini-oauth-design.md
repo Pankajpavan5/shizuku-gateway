@@ -14,11 +14,12 @@ authorization code + PKCE. The relay currently accepts only `MCP_HTTP_TOKEN`.
 - Restrict dynamic client redirect URIs to Google OAuth redirect hosts and
   localhost for local testing.
 - Support PKCE S256, refresh tokens (stable, not rotated), and token revocation.
-- Keep state in memory, matching the relay's existing memory-only design.
+- Keep clients and tokens valid across restarts by signing them with a key
+  derived from `MCP_HTTP_TOKEN`.
 
 ## Non-goals
 
-- Persistent OAuth state across restarts or Render sleeps.
+- Persistent authorization codes or revocation lists across restarts.
 - Registering/publishing in Google Connected Console.
 - Changing the Android app or device protocol.
 
@@ -31,8 +32,11 @@ authorization code + PKCE. The relay currently accepts only `MCP_HTTP_TOKEN`.
 - `/mcp` and `/devices` accept either the static MCP token or a live OAuth access
   token. A 401 includes `WWW-Authenticate: Bearer resource_metadata=...`.
 - Public URLs come from `X-Forwarded-Proto` / `Host` (fallback `http://localhost`).
-- Access tokens expire after 1 hour; refresh tokens expire after 30 days and are
-  extended on refresh without rotation.
+- Client IDs, access tokens, and refresh tokens are HMAC-signed compact JSON.
+  Access tokens expire after 1 hour; refresh tokens expire after 365 days and are
+  returned unchanged on refresh.
+- Authorization codes and the revocation set stay in memory. Rotating
+  `MCP_HTTP_TOKEN` changes the signing key and invalidates all OAuth state.
 
 ## Security notes
 

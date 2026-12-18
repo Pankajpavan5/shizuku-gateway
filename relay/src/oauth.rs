@@ -22,22 +22,21 @@ use sha2::{Digest, Sha256};
 use crate::{bearer, ct_eq, now_secs, App};
 
 const ACCESS_TTL: u64 = 3600;
-const REFRESH_TTL: u64 = 30 * 24 * 3600;
+const REFRESH_TTL: u64 = 365 * 24 * 3600;
+const CLIENT_TTL: u64 = 10 * 365 * 24 * 3600;
 const CODE_TTL: u64 = 300;
-const MAX_CLIENTS: usize = 1024;
 
 pub(crate) struct OAuthState {
-    clients: HashMap<String, Client>,
+    key: [u8; 32],
     codes: HashMap<String, AuthCode>,
-    access: HashMap<String, AccessToken>,
-    refresh: HashMap<String, RefreshToken>,
+    revoked: HashMap<String, u64>,
 }
 
 #[derive(Clone)]
 struct Client {
     name: String,
     redirect_uris: Vec<String>,
-    secret: Option<String>,
+    secret_hash: Option<String>,
 }
 
 struct AuthCode {
@@ -48,41 +47,131 @@ struct AuthCode {
     expires_at: u64,
 }
 
-struct AccessToken {
-    expires_at: u64,
-    refresh_token: Option<String>,
-}
-
-#[derive(Clone)]
-struct RefreshToken {
-    client_id: String,
-    scope: String,
-    expires_at: u64,
-}
-
 impl OAuthState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(mcp_token: &str) -> Self {
+        let digest = Sha256::digest(format!("shizuku-oauth:{mcp_token}").as_bytes());
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest);
         Self {
-            clients: HashMap::new(),
+            key,
             codes: HashMap::new(),
-            access: HashMap::new(),
-            refresh: HashMap::new(),
+            revoked: HashMap::new(),
         }
     }
 
     fn prune(&mut self) {
         let now = now_secs();
         self.codes.retain(|_, c| c.expires_at > now);
-        self.access.retain(|_, a| a.expires_at > now);
-        self.refresh.retain(|_, r| r.expires_at > now);
+        self.revoked.retain(|_, exp| *exp > now);
     }
 
-    pub(crate) fn valid_access_token(&mut self, token: &str) -> bool {
-        self.prune();
-        self.access
-            .get(token)
-            .is_some_and(|a| a.expires_at > now_secs())
+    fn sign(&self, payload: &Value) -> String {
+        let body = serde_json::to_vec(payload).expect("oauth payload serializes");
+        let sig = hmac_sha256(&self.key, &body);
+        format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(&body),
+            URL_SAFE_NO_PAD.encode(sig)
+        )
     }
+
+    fn verify(&self, token: &str) -> Option<Value> {
+        if token.len() > 4096 {
+            return None;
+        }
+        let (body, sig) = token.split_once('.')?;
+        let body = URL_SAFE_NO_PAD.decode(body).ok()?;
+        let expected = URL_SAFE_NO_PAD.encode(hmac_sha256(&self.key, &body));
+        if !ct_eq(sig, &expected) {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(&body).ok()?;
+        if v.get("exp").and_then(Value::as_u64)? <= now_secs() {
+            return None;
+        }
+        Some(v)
+    }
+
+    fn client(&self, client_id: &str) -> Option<Client> {
+        let v = self.verify(client_id)?;
+        if v.get("typ").and_then(Value::as_str) != Some("client") {
+            return None;
+        }
+        let name: String = v
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("MCP client")
+            .chars()
+            .take(100)
+            .collect();
+        let redirect_uris: Vec<String> = v
+            .get("redirect_uris")?
+            .as_array()?
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if redirect_uris.is_empty() || redirect_uris.iter().any(|u| !valid_redirect_uri(u)) {
+            return None;
+        }
+        Some(Client {
+            name,
+            redirect_uris,
+            secret_hash: v
+                .get("secret_hash")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+
+    fn valid_access_token(&mut self, token: &str) -> bool {
+        self.prune();
+        let Some(v) = self.verify(token) else {
+            return false;
+        };
+        if v.get("typ").and_then(Value::as_str) != Some("access") {
+            return false;
+        }
+        let Some(gid) = v.get("gid").and_then(Value::as_str) else {
+            return false;
+        };
+        !self.revoked.contains_key(gid)
+    }
+
+    fn revoke_grant(&mut self, gid: &str) {
+        self.revoked
+            .insert(gid.to_string(), now_secs() + REFRESH_TTL);
+    }
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    for b in block {
+        inner.update([b ^ 0x36]);
+    }
+    inner.update(msg);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    for b in block {
+        outer.update([b ^ 0x5c]);
+    }
+    outer.update(inner);
+    let out = outer.finalize();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&out);
+    result
+}
+
+fn hash_secret(secret: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(secret.as_bytes()))
 }
 
 pub(crate) async fn is_mcp_authorized(st: &App, headers: &HeaderMap) -> bool {
@@ -345,7 +434,7 @@ async fn validate_client_redirect(st: &App, req: &AuthRequest) -> Result<Client,
     let client = {
         let mut o = st.oauth.lock().await;
         o.prune();
-        o.clients.get(&req.client_id).cloned()
+        o.client(&req.client_id)
     };
     let Some(client) = client else {
         return Err("invalid client_id");
@@ -455,34 +544,32 @@ pub(crate) async fn register(State(st): State<App>, body: String) -> Response {
             )
         }
     };
-    let client_id = random_token(24);
     let secret = if method == "none" {
         None
     } else {
         Some(random_token(32))
     };
-    {
-        let mut o = st.oauth.lock().await;
-        o.prune();
-        if o.clients.len() >= MAX_CLIENTS {
-            return oauth_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-                "too many registered clients",
-            );
-        }
-        o.clients.insert(
-            client_id.clone(),
-            Client {
-                name: name.clone(),
-                redirect_uris: redirect_uris.clone(),
-                secret: secret.clone(),
-            },
+    let issued = now_u64();
+    let payload = json!({
+        "typ": "client",
+        "name": name,
+        "redirect_uris": redirect_uris,
+        "secret_hash": secret.as_deref().map(hash_secret),
+        "method": method,
+        "iat": issued,
+        "exp": issued + CLIENT_TTL,
+    });
+    let client_id = st.oauth.lock().await.sign(&payload);
+    if client_id.len() > 4096 {
+        return oauth_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_redirect_uri",
+            "redirect_uris are too large",
         );
     }
     let mut res = json!({
         "client_id": client_id,
-        "client_id_issued_at": now_u64(),
+        "client_id_issued_at": issued,
         "client_name": name,
         "redirect_uris": redirect_uris,
         "grant_types": ["authorization_code", "refresh_token"],
@@ -618,15 +705,12 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
     let (client, grant_type) = {
         let mut o = st.oauth.lock().await;
         o.prune();
-        (
-            o.clients.get(&client_id).cloned(),
-            p.get("grant_type").cloned(),
-        )
+        (o.client(&client_id), p.get("grant_type").cloned())
     };
     let Some(client) = client else {
         return oauth_err(StatusCode::UNAUTHORIZED, "invalid_client", "unknown client");
     };
-    if let Some(expected) = &client.secret {
+    if let Some(expected) = &client.secret_hash {
         let Some(given) = secret.as_deref() else {
             return oauth_err(
                 StatusCode::UNAUTHORIZED,
@@ -634,7 +718,7 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
                 "client_secret is required",
             );
         };
-        if !ct_eq(given, expected) {
+        if !ct_eq(&hash_secret(given), expected) {
             return oauth_err(
                 StatusCode::UNAUTHORIZED,
                 "invalid_client",
@@ -684,23 +768,22 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
                         "authorization code does not match request",
                     );
                 }
-                let access = random_token(32);
-                let refresh = random_token(48);
-                o.access.insert(
-                    access.clone(),
-                    AccessToken {
-                        expires_at: now + ACCESS_TTL,
-                        refresh_token: Some(refresh.clone()),
-                    },
-                );
-                o.refresh.insert(
-                    refresh.clone(),
-                    RefreshToken {
-                        client_id: client_id.clone(),
-                        scope: record.scope.clone(),
-                        expires_at: now + REFRESH_TTL,
-                    },
-                );
+                let gid = random_token(16);
+                let access = o.sign(&json!({
+                    "typ": "access",
+                    "gid": gid,
+                    "jti": random_token(8),
+                    "cid": client_id.clone(),
+                    "scope": record.scope.clone(),
+                    "exp": now + ACCESS_TTL,
+                }));
+                let refresh = o.sign(&json!({
+                    "typ": "refresh",
+                    "gid": gid,
+                    "cid": client_id.clone(),
+                    "scope": record.scope.clone(),
+                    "exp": now + REFRESH_TTL,
+                }));
                 (access, refresh, record.scope)
             };
             json_no_store(
@@ -726,32 +809,50 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
             let (access, scope) = {
                 let mut o = st.oauth.lock().await;
                 o.prune();
-                let Some(record) = o.refresh.get(refresh).cloned() else {
+                let Some(record) = o.verify(refresh) else {
                     return oauth_err(
                         StatusCode::BAD_REQUEST,
                         "invalid_grant",
                         "unknown or expired refresh token",
                     );
                 };
-                if record.expires_at <= now || record.client_id != client_id {
+                if record.get("typ").and_then(Value::as_str) != Some("refresh")
+                    || record.get("cid").and_then(Value::as_str) != Some(client_id.as_str())
+                {
                     return oauth_err(
                         StatusCode::BAD_REQUEST,
                         "invalid_grant",
                         "refresh token does not match client",
                     );
                 }
-                if let Some(r) = o.refresh.get_mut(refresh) {
-                    r.expires_at = now + REFRESH_TTL;
+                let Some(gid) = record.get("gid").and_then(Value::as_str) else {
+                    return oauth_err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "malformed refresh token",
+                    );
+                };
+                if o.revoked.contains_key(gid) {
+                    return oauth_err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "refresh token was revoked",
+                    );
                 }
-                let access = random_token(32);
-                o.access.insert(
-                    access.clone(),
-                    AccessToken {
-                        expires_at: now + ACCESS_TTL,
-                        refresh_token: Some(refresh.clone()),
-                    },
-                );
-                (access, record.scope)
+                let scope = record
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mcp")
+                    .to_string();
+                let access = o.sign(&json!({
+                    "typ": "access",
+                    "gid": gid,
+                    "jti": random_token(8),
+                    "cid": client_id.clone(),
+                    "scope": scope.clone(),
+                    "exp": now + ACCESS_TTL,
+                }));
+                (access, scope)
             };
             json_no_store(
                 StatusCode::OK,
@@ -778,20 +879,10 @@ pub(crate) async fn revoke(State(st): State<App>, body: String) -> Response {
     if !token.is_empty() {
         let mut o = st.oauth.lock().await;
         o.prune();
-        let refresh = match o.access.remove(token) {
-            Some(access) => access.refresh_token,
-            None => {
-                if o.refresh.remove(token).is_some() {
-                    Some(token.to_string())
-                } else {
-                    None
-                }
+        if let Some(v) = o.verify(token) {
+            if let Some(gid) = v.get("gid").and_then(Value::as_str) {
+                o.revoke_grant(gid);
             }
-        };
-        if let Some(refresh) = refresh {
-            o.refresh.remove(&refresh);
-            o.access
-                .retain(|_, a| a.refresh_token.as_deref() != Some(refresh.as_str()));
         }
     }
     let mut res = StatusCode::OK.into_response();

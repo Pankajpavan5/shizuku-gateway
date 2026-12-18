@@ -88,7 +88,7 @@ fn state(mcp: &str, relay: &str) -> App {
         pending: Arc::new(Mutex::new(HashMap::new())),
         seq: Arc::new(AtomicU64::new(1)),
         arena: Arc::new(Mutex::new(arena::ArenaState::new())),
-        oauth: Arc::new(Mutex::new(oauth::OAuthState::new())),
+        oauth: Arc::new(Mutex::new(oauth::OAuthState::new(mcp))),
     }
 }
 
@@ -274,7 +274,7 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
 
 async fn root() -> impl IntoResponse {
     concat!(
-        "shizuku-relay 0.4.0\n",
+        "shizuku-relay 0.4.1\n",
         "mcp: POST /mcp (Bearer or OAuth access token)\n",
         "oauth: /.well-known/oauth-authorization-server, /register, /authorize, /token, /revoke\n",
         "relay: GET /relay (Bearer)\n",
@@ -395,7 +395,7 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "shizuku-relay", "version": "0.4.0"},
+            "serverInfo": {"name": "shizuku-relay", "version": "0.4.1"},
             "instructions": "Android device control via Shizuku. Run doctor first to check the device link. Tools execute shell commands and UI actions on the connected phone; commands may need approval in the phone app."
         }),
         "ping" => json!({}),
@@ -1890,6 +1890,66 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{text}");
         let v: Value = serde_json::from_str(&text).unwrap();
         assert!(v["access_token"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn oauth_registration_and_tokens_survive_restart() {
+        let st1 = test_state();
+        let (status, v, text) = register_client(&st1, "Gemini", TEST_REDIRECT, "none").await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let id = v["client_id"].as_str().unwrap().to_string();
+        let (access1, token1) = oauth_token(&st1, &id).await;
+        let refresh = token1["refresh_token"].as_str().unwrap().to_string();
+
+        // A fresh App has the same MCP_HTTP_TOKEN but no OAuth memory.
+        let st2 = test_state();
+
+        let (status, _, text) = mcp_req(
+            &st2,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            &access1,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        let (status, headers, text) = authorize_code(&st2, &id, "mcp-token-0123456789").await;
+        assert_eq!(status, StatusCode::FOUND, "{text}");
+        let (code, _) = code_from_location(&headers);
+        let (status, _, text) = post_form(
+            &st2,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", TEST_REDIRECT),
+                ("client_id", &id),
+                ("code_verifier", PKCE_VERIFIER),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        let (status, _, text) = post_form(
+            &st2,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+                ("client_id", &id),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let token2: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(token2["refresh_token"], refresh);
+        let access2 = token2["access_token"].as_str().unwrap();
+        let (status, _, text) = mcp_req(
+            &st2,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            access2,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
     }
 
     #[tokio::test]

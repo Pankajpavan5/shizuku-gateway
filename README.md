@@ -124,10 +124,14 @@ Setup:
 3. The browser opens the relay consent page. Enter `MCP_HTTP_TOKEN` and approve.
 4. In chat, mention the connected app (`@...`) and ask it to *"Run doctor."*
 
-Tokens are stored in memory only. A Render sleep, restart, or redeploy drops
-clients and tokens, so Gemini must be linked again. Dynamic registration only
-accepts Google OAuth redirect URLs (`oauth-redirect*.googleusercontent.com/r/*`
-or `/a/*`) and localhost for local testing.
+OAuth clients and tokens are signed with a key derived from `MCP_HTTP_TOKEN`, so
+they survive Render sleep, restart, and redeploy. Rotating `MCP_HTTP_TOKEN`
+invalidates every OAuth client and token. Authorization codes stay in memory for
+5 minutes; if the service restarts during linking, retry the link. Revocation is
+best-effort while the process lives; rotate `MCP_HTTP_TOKEN` to revoke tokens
+that must not survive a restart. Dynamic registration only accepts Google OAuth
+redirect URLs (`oauth-redirect*.googleusercontent.com/r/*` or `/a/*`) and
+localhost for local testing.
 
 ## 4. Check by hand
 

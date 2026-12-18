@@ -4,7 +4,7 @@
 
 **Goal:** Allow Gemini custom Connected Apps to connect to the shizuku-gateway MCP server via OAuth 2.1 while preserving static bearer access.
 
-**Architecture:** Add a focused `relay/src/oauth.rs` module with in-memory OAuth state and route handlers. Extend the existing MCP gate to accept static tokens or OAuth access tokens and emit RFC 9728 discovery challenges.
+**Architecture:** Add a focused `relay/src/oauth.rs` module with signed OAuth state and route handlers. Extend the existing MCP gate to accept static tokens or OAuth access tokens and emit RFC 9728 discovery challenges.
 
 **Tech Stack:** Rust, axum 0.8, tokio, serde_json, sha2, base64, form_urlencoded, getrandom.
 
@@ -14,7 +14,7 @@
 
 - `MCP_HTTP_TOKEN` and `RELAY_TOKEN` remain required and distinct (>= 32 chars).
 - Static `Authorization: Bearer MCP_HTTP_TOKEN` must continue to work.
-- OAuth state is memory-only.
+- OAuth clients and tokens are signed and survive restart; codes and revocations are memory-only.
 - Redirect URIs allowed: `https://oauth-redirect[.-sandbox.-test].googleusercontent.com/r/*` or `/a/*`, and localhost/127.0.0.1 HTTP(S).
 - PKCE S256 only.
 - Refresh token is returned unchanged on refresh.
@@ -70,5 +70,5 @@
 **Files:**
 - Modify: `README.md`
 
-- [ ] Document Gemini setup, OAuth endpoints, redirect restrictions, and memory-only state.
+- [ ] Document Gemini setup, OAuth endpoints, redirect restrictions, and restart-safe signed tokens.
 - [ ] Run full tests/clippy; commit and push to `Pankajpavan5/shizuku-gateway`.
