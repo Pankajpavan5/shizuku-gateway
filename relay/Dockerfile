@@ -1,4 +1,8 @@
 FROM rust:1-slim AS build
+# rquickjs-sys compiles QuickJS C code.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

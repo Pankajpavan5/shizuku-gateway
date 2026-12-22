@@ -30,7 +30,9 @@ use tokio::{
 };
 
 mod arena;
+mod codemode;
 mod oauth;
+mod ui;
 use arena::{record_exec, run_tool as arena_run_tool, tools as arena_tools};
 
 const OUT_CAP: usize = 256 * 1024;
@@ -274,7 +276,7 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
 
 async fn root() -> impl IntoResponse {
     concat!(
-        "shizuku-relay 0.4.2\n",
+        "shizuku-relay 0.5.0\n",
         "mcp: POST /mcp (Bearer or OAuth access token)\n",
         "oauth: /.well-known/oauth-authorization-server, /register, /authorize, /token, /revoke\n",
         "relay: GET /relay (Bearer)\n",
@@ -395,7 +397,7 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "shizuku-relay", "version": "0.4.2"},
+            "serverInfo": {"name": "shizuku-relay", "version": "0.5.0"},
             "instructions": "Android device control via Shizuku. Run doctor first to check the device link. Tools execute shell commands and UI actions on the connected phone; commands may need approval in the phone app."
         }),
         "ping" => json!({}),
@@ -404,10 +406,13 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
             let name = params["name"].as_str().unwrap_or("");
             let args = &params["arguments"];
             let caller = arena::agent_of(headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or(""));
-            return match if arena_tools().as_array().unwrap().iter().any(|t| t["name"] == name) {
-                arena_run_tool(&st, name, args, &caller).await
+            return match if name == "execute" {
+                match args["code"].as_str() {
+                    Some(code) => codemode::run_execute(&st, code, &caller).await,
+                    None => Err("code is required".into()),
+                }
             } else {
-                run_relay_tool(&st, name, args).await
+                run_any_tool(&st, name, args, &caller).await
             } {
                 Ok(content) => Json(json!({
                     "jsonrpc": "2.0", "id": id,
@@ -424,6 +429,14 @@ async fn mcp_post(State(st): State<App>, headers: HeaderMap, body: String) -> Re
         _ => return rpc_err(id, -32601, format!("unknown method: {method}")),
     };
     Json(json!({"jsonrpc": "2.0", "id": id, "result": out})).into_response()
+}
+
+pub(crate) async fn run_any_tool(st: &App, name: &str, a: &Value, caller: &str) -> Result<Vec<Value>, String> {
+    if arena_tools().as_array().is_some_and(|ts| ts.iter().any(|t| t["name"] == name)) {
+        arena_run_tool(st, name, a, caller).await
+    } else {
+        run_relay_tool(st, name, a).await
+    }
 }
 
 fn rpc_err(id: Value, code: i64, message: String) -> Response {
@@ -633,7 +646,7 @@ async fn run_relay_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Value>, S
                     OUT_CAP,
                 )
                 .await?;
-                let rows = parse_ui(&out);
+                let rows = ui::render_xml(&out);
                 if rows.is_empty() {
                     return Err("No UI elements. Screen may be locked or moving. Try screenshot.".into());
                 }
@@ -657,7 +670,12 @@ async fn run_relay_tool(st: &App, name: &str, a: &Value) -> Result<Vec<Value>, S
                 }
                 Ok(vec![json!({"type": "image", "data": data, "mimeType": "image/png"})])
             }
-            "input" => Ok(vec![json!({"type": "text", "text": exec_cmd(st, dev, &build_input(a)?, EXEC_SECS, OUT_CAP).await?})]),
+            "input" => {
+                let cmd = build_input(a)?;
+                let label = format!("input {}", a["action"].as_str().unwrap_or(""));
+                let out = ui::run_action_with_diff(st, dev, &cmd, EXEC_SECS, &label).await?;
+                Ok(vec![json!({"type": "text", "text": out})])
+            }
             "current_app" => Ok(vec![json!({"type": "text", "text": exec_cmd(
                 st,
                 dev,
@@ -730,9 +748,9 @@ fn tools() -> Value {
         { "name": "doctor", "description": "Preflight check. Run this first to test the device link.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "adb_shell", "description": "Run one shell command with shell (adb) rights via Shizuku. Output cap 256 KB. Commands run one at a time per device.", "inputSchema": { "type": "object", "properties": { "command": { "type": "string", "description": "Shell command, e.g. 'dumpsys battery'" } }, "required": ["command"] } },
         { "name": "device_info", "description": "Model, Android version, SDK, ABI and battery level.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "ui_dump", "description": "List up to 150 on-screen elements: text, resource-id, class, clickable flag, center x,y. Fails on a locked or animated screen.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "ui_dump", "description": "On-screen UI as screen text plus clickable/non-clickable elements: label, tap point, bounds, class, resource-id. Call once; later tap/scroll tools report the UI change automatically. Fails on a locked or animated screen.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "screenshot", "description": "Capture the screen and return a PNG image. Fails if the screen is locked or off.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "input", "description": "Tap, swipe, press a key or type text. Text: ASCII letters, digits and .,:/@_+- only. Spaces become %s.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["tap", "swipe", "key", "text"] }, "x": { "type": "integer", "minimum": 0, "maximum": 10000 }, "y": { "type": "integer", "minimum": 0, "maximum": 10000 }, "x2": { "type": "integer", "minimum": 0, "maximum": 10000 }, "y2": { "type": "integer", "minimum": 0, "maximum": 10000 }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }, "key": { "type": "string", "description": "Key name, e.g. HOME, BACK, ENTER" }, "text": { "type": "string", "description": "ASCII text to type" } }, "required": ["action"] } },
+        { "name": "input", "description": "Tap, swipe, press a key or type text. Returns the UI change after the action (no extra ui_dump needed). Text: ASCII letters, digits and .,:/@_+- only. Spaces become %s.", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["tap", "swipe", "key", "text"] }, "x": { "type": "integer", "minimum": 0, "maximum": 10000 }, "y": { "type": "integer", "minimum": 0, "maximum": 10000 }, "x2": { "type": "integer", "minimum": 0, "maximum": 10000 }, "y2": { "type": "integer", "minimum": 0, "maximum": 10000 }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 10000 }, "key": { "type": "string", "description": "Key name, e.g. HOME, BACK, ENTER" }, "text": { "type": "string", "description": "ASCII text to type" } }, "required": ["action"] } },
         { "name": "current_app", "description": "Foreground activity and window focus. Shows which app is in front.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "screen_state", "description": "Screen on/off, wakefulness and keyguard state.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "observe", "description": "One snapshot: screen state, foreground app and up to 150 UI elements. A failed part does not hide the others.", "inputSchema": { "type": "object", "properties": {} } },
@@ -754,6 +772,12 @@ fn tools() -> Value {
     }
 
     out.append(&mut relay);
+    let sigs = codemode::api_signatures(&json!(out));
+    out.push(json!({
+        "name": "execute",
+        "description": format!("Code Mode: run JavaScript in a sandbox; call tools as await shizuku.<name>(args). Only console.log output and the returned value come back. Limits: code 16 KB, max 10 shizuku calls, 240 s total. No network, imports, or timers. Each device command still needs phone approval.\n\nTypeScript API:\ndeclare const shizuku: {{\n{sigs}\n}};"),
+        "inputSchema": {"type": "object", "properties": {"code": {"type": "string", "description": "JavaScript to run (top-level await allowed; use return value / console.log for output)"}}, "required": ["code"]}
+    }));
     json!(out)
 }
 
@@ -1086,7 +1110,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         // relay 11 + arena 21 = 32
-        assert_eq!(names.len(), 32, "names={names:?}");
+        assert_eq!(names.len(), 33, "names={names:?}");
         assert!(names.contains(&"connected_devices_online"));
         assert!(names.contains(&"screenshot"));
         assert!(names.contains(&"say"));

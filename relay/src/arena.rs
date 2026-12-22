@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use crate::{exec_cmd, parse_ui, App, EXEC_SECS, OUT_CAP};
+use crate::{exec_cmd, parse_ui, ui, App, EXEC_SECS, OUT_CAP};
 
 const DEFAULT_CHANNEL: &str = "group";
 const MAX_SHORTCUTS: usize = 50;
@@ -233,12 +233,12 @@ pub(crate) fn tools() -> Value {
         { "name": "shortcut_toggle", "description": "Enable or disable a shortcut.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "enabled": { "type": "boolean" } }, "required": ["name"] } },
         { "name": "shortcut_run", "description": "Run a saved shortcut by name on the device.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "device": { "type": "string" }, "timeout": { "type": "integer" } }, "required": ["name"] } },
         { "name": "logs", "description": "Recent commands run on the device: what, where, exit code, duration. Entries older than 24 h are pruned.", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer" }, "hours": { "type": "number" } } } },
-        { "name": "click", "description": "Tap the screen at x, y.", "inputSchema": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "device": { "type": "string" } }, "required": ["x", "y"] } },
-        { "name": "long_press", "description": "Press and hold at x, y for `ms`.", "inputSchema": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "ms": { "type": "integer", "description": "Milliseconds" }, "device": { "type": "string" } }, "required": ["x", "y"] } },
-        { "name": "scroll", "description": "Scroll down/up/left/right across `percent` of the screen, centred.", "inputSchema": { "type": "object", "properties": { "direction": { "type": "string", "description": "down|up|left|right" }, "percent": { "type": "number", "description": "0..1" }, "device": { "type": "string" } } } },
-        { "name": "swipe", "description": "Swipe from x1,y1 to x2,y2 over duration_ms.", "inputSchema": { "type": "object", "properties": { "x1": { "type": "integer" }, "y1": { "type": "integer" }, "x2": { "type": "integer" }, "y2": { "type": "integer" }, "duration_ms": { "type": "integer" }, "device": { "type": "string" } }, "required": ["x1", "y1", "x2", "y2"] } },
-        { "name": "type_text", "description": "Type text on the device.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "device": { "type": "string" } }, "required": ["text"] } },
-        { "name": "key", "description": "Press a key: BACK, HOME, ENTER, VOLUME_UP, etc.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "Key name" }, "device": { "type": "string" } }, "required": ["name"] } },
+        { "name": "click", "description": "Tap the screen at x, y. Returns the UI change after the tap (no extra ui_dump needed).", "inputSchema": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "device": { "type": "string" } }, "required": ["x", "y"] } },
+        { "name": "long_press", "description": "Press and hold at x, y for `ms`. Returns the UI change after the press.", "inputSchema": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "ms": { "type": "integer", "description": "Milliseconds" }, "device": { "type": "string" } }, "required": ["x", "y"] } },
+        { "name": "scroll", "description": "Scroll down/up/left/right across `percent` of the screen, centred. Returns the UI change after scrolling.", "inputSchema": { "type": "object", "properties": { "direction": { "type": "string", "description": "down|up|left|right" }, "percent": { "type": "number", "description": "0..1" }, "device": { "type": "string" } } } },
+        { "name": "swipe", "description": "Swipe from x1,y1 to x2,y2 over duration_ms. Returns the UI change after the swipe.", "inputSchema": { "type": "object", "properties": { "x1": { "type": "integer" }, "y1": { "type": "integer" }, "x2": { "type": "integer" }, "y2": { "type": "integer" }, "duration_ms": { "type": "integer" }, "device": { "type": "string" } }, "required": ["x1", "y1", "x2", "y2"] } },
+        { "name": "type_text", "description": "Type text on the device. Returns the UI change after typing.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "device": { "type": "string" } }, "required": ["text"] } },
+        { "name": "key", "description": "Press a key: BACK, HOME, ENTER, VOLUME_UP, etc. Returns the UI change after the key.", "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "Key name" }, "device": { "type": "string" } }, "required": ["name"] } },
         { "name": "screen_text", "description": "Read every on-screen element with its tap point.", "inputSchema": { "type": "object", "properties": { "only": { "type": "string", "description": "all|clickable|..." }, "limit": { "type": "integer" }, "device": { "type": "string" } } } },
         { "name": "screen_size", "description": "Screen width/height/density via wm size/density.", "inputSchema": { "type": "object", "properties": { "device": { "type": "string" }, "refresh": { "type": "boolean" } } } },
         { "name": "run", "description": "Run one shell command on the device (alias of adb_shell).", "inputSchema": { "type": "object", "properties": { "command": { "type": "string", "description": "Shell command" }, "device": { "type": "string" }, "timeout": { "type": "integer" } }, "required": ["command"] } },
@@ -647,7 +647,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value, caller: &str) -> R
             let secs: u64 = secs_of(a);
             let x = num(a, "x")?; let y = num(a, "y")?;
             let cmd = format!("input tap {x} {y}");
-            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            let out = ui::run_action_with_diff(st, dev, &cmd, secs, &format!("tap({x},{y})")).await?;
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "long_press" => {
@@ -656,7 +656,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value, caller: &str) -> R
             let x = num(a, "x")?; let y = num(a, "y")?;
             let ms = a.get("ms").and_then(Value::as_u64).filter(|v| (0..=10000).contains(v)).unwrap_or(1000);
             let cmd = format!("input swipe {x} {y} {x} {y} {ms}");
-            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            let out = ui::run_action_with_diff(st, dev, &cmd, secs, &format!("long_press({x},{y})")).await?;
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "scroll" => {
@@ -675,7 +675,8 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value, caller: &str) -> R
                 "right" => (cx - (cx as f64 * pct) as i32, cy, cx + (cx as f64 * pct) as i32, cy),
                 _ => return Err(format!("direction must be down|up|left|right, got '{direction}'")),
             };
-            let out = exec_cmd(st, dev, &format!("input swipe {x1} {y1} {x2} {y2} 300"), secs, OUT_CAP).await?;
+            let cmd = format!("input swipe {x1} {y1} {x2} {y2} 300");
+            let out = ui::run_action_with_diff(st, dev, &cmd, secs, &format!("scroll({direction})")).await?;
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "swipe" => {
@@ -685,7 +686,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value, caller: &str) -> R
             let x2 = num(a, "x2")?; let y2 = num(a, "y2")?;
             let ms = a.get("duration_ms").and_then(Value::as_u64).filter(|v| (0..=10000).contains(v)).unwrap_or(300);
             let cmd = format!("input swipe {x1} {y1} {x2} {y2} {ms}");
-            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            let out = ui::run_action_with_diff(st, dev, &cmd, secs, &format!("swipe({x1},{y1}->{x2},{y2})")).await?;
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "type_text" => {
@@ -700,7 +701,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value, caller: &str) -> R
                 return Err("text allows ASCII letters, digits and .,:/@_+- only".into());
             }
             let cmd = format!("input text {}", text.replace(' ', "%s"));
-            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            let out = ui::run_action_with_diff(st, dev, &cmd, secs, "type_text").await?;
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "key" => {
@@ -714,7 +715,7 @@ pub(crate) async fn run_tool(st: &App, name: &str, a: &Value, caller: &str) -> R
                 return Err("key must be A-Z, 0-9 or _, e.g. HOME".into());
             }
             let cmd = format!("input keyevent {name}");
-            let out = exec_cmd(st, dev, &cmd, secs, OUT_CAP).await?;
+            let out = ui::run_action_with_diff(st, dev, &cmd, secs, &format!("key({name})")).await?;
             Ok(vec![json!({ "type": "text", "text": out })])
         }
         "screen_text" => {

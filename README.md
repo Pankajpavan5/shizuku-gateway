@@ -27,6 +27,22 @@ Every device tool takes an optional `device` (device id, or name/model): omit it
 when one device is connected; required when several are. `connected_devices_online`
 lists who is online.
 
+## Code Mode (`execute`)
+
+Tool 33 is `execute`: send JavaScript, the relay runs it in a QuickJS sandbox
+(no network, imports, or timers), and only `console.log` output plus the return
+value come back. Inside the script, every other tool is an async function on
+`shizuku` — the `execute` tool description carries the generated TypeScript
+signatures. Limits: code 16 KB, max 10 `shizuku.*` calls, 240 s total, output
+capped at 256 KB. Each device command inside a script still prompts for phone
+approval, one by one. All 32 direct tools stay available unchanged.
+
+```js
+const ctx = await shizuku.current_app({});
+const out = await shizuku.adb_shell({command: "dumpsys window | grep mCurrentFocus"});
+console.log(ctx, out.trim());
+```
+
 ## Multi-device
 
 The relay accepts many phone WebSocket links, keyed by a stable Android
