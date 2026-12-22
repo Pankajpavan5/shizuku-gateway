@@ -101,15 +101,37 @@ Claude Code / generic JSON config:
 }
 ```
 
-ChatGPT and other connector UIs: pick "custom connector", paste the `/mcp`
-URL, and set the Bearer header.
+For clients that support a static header, use the config above with the
+`/mcp` URL. ChatGPT, Gemini, and other connector UIs that cannot send a static
+Bearer header use OAuth below.
 
 Then ask the model: *"Run doctor."* You should get a UID and an SDK number from
 the phone.
 
+### ChatGPT custom MCP server
+
+ChatGPT's custom MCP server form has no field for a static `Authorization`
+header. Use OAuth:
+
+1. Deploy the relay on public HTTPS (Render).
+2. In ChatGPT, open **Plugins**, select **+ > Add custom MCP server**, and set:
+   - Server URL: `https://<your-service>.onrender.com/mcp`
+   - Authentication: **OAuth**
+   - Leave client ID and client secret empty so ChatGPT uses Dynamic Client
+     Registration.
+3. Create the plugin/app, then click **Connect** if ChatGPT asks.
+4. The browser opens the relay consent page. Enter `MCP_HTTP_TOKEN` and approve.
+5. In a chat with the plugin enabled, ask it to *"Run doctor."*
+
+The relay advertises RFC 9207 issuer identification, so ChatGPT uses the stable
+callback `https://chatgpt.com/connector_platform_oauth_redirect`. It also accepts
+ChatGPT's per-app callback form
+`https://chatgpt.com/connector/oauth/<callback_id>` when displayed by ChatGPT.
+OAuth tokens are bound to the audience `https://<your-service>.onrender.com/mcp`.
+
 ### Gemini custom Connected Apps
 
-Gemini cannot send a static Bearer header. The relay now exposes OAuth 2.1
+Gemini cannot send a static Bearer header. The relay exposes OAuth 2.1
 discovery, Dynamic Client Registration, PKCE, refresh, and revocation:
 
 - `/.well-known/oauth-protected-resource` (also `/.well-known/oauth-protected-resource/mcp`)
@@ -130,14 +152,15 @@ invalidates every OAuth client and token. Authorization codes stay in memory for
 5 minutes; if the service restarts during linking, retry the link. Revocation is
 best-effort while the process lives; rotate `MCP_HTTP_TOKEN` to revoke tokens
 that must not survive a restart. Dynamic registration only accepts Google OAuth
-redirect URLs (`oauth-redirect*.googleusercontent.com/r/*` or `/a/*`) and
-localhost for local testing.
+redirect URLs (`oauth-redirect*.googleusercontent.com/r/*` or `/a/*`), ChatGPT
+redirect URLs (`chatgpt.com/connector_platform_oauth_redirect` and
+`chatgpt.com/connector/oauth/<callback_id>`), and localhost for local testing.
 
 To use fixed credentials instead of Dynamic Client Registration, set
 `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET` on Render, then enter the same two
 values under Gemini's **Additional settings**. The secret may be sent as
-`client_secret_post` or HTTP Basic. Redirect URIs still must be a Google OAuth
-redirect URL or localhost.
+`client_secret_post` or HTTP Basic. Redirect URIs still must be a Google,
+ChatGPT, or localhost URL.
 
 ## 4. Check by hand
 
@@ -153,9 +176,10 @@ curl -s https://<service>.onrender.com/mcp \
 
 ## Rules that the code enforces
 
-- MCP calls need `MCP_HTTP_TOKEN` or a live OAuth access token. OAuth consent
-  asks for `MCP_HTTP_TOKEN`; PKCE is S256 only and refresh tokens are not
-  rotated. The device link needs `RELAY_TOKEN`. Token compare has no early exit.
+- MCP calls need `MCP_HTTP_TOKEN` or a live OAuth access token. OAuth access
+  tokens are bound to the `{origin}/mcp` audience and OAuth consent asks for
+  `MCP_HTTP_TOKEN`; PKCE is S256 only and refresh tokens are not rotated. The
+  device link needs `RELAY_TOKEN`. Token compare has no early exit.
 - One command runs at a time. The relay waits up to 75 s (30 s approval + 30 s shell), then fails.
 - Output cap: 256 KB. Screenshot cap: 8 MB. Command cap: 4096 bytes.
 - `input text` accepts ASCII letters, digits and `.,:/@_+-` only. Spaces become

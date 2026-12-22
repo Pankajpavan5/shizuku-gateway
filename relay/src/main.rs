@@ -1566,6 +1566,21 @@ mod tests {
         (code.expect("code"), state.unwrap_or_default())
     }
 
+    fn location_params(
+        headers: &axum::http::HeaderMap,
+    ) -> (String, HashMap<String, String>) {
+        let loc = headers
+            .get("location")
+            .expect("location header")
+            .to_str()
+            .unwrap();
+        let (base, query) = loc.split_once('?').expect("query in redirect");
+        let params = form_urlencoded::parse(query.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        (base.to_string(), params)
+    }
+
     const TEST_REDIRECT: &str = "https://oauth-redirect.googleusercontent.com/r/test";
     const PKCE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     const PKCE_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -1660,6 +1675,10 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("S256")));
+        assert_eq!(
+            v["authorization_response_iss_parameter_supported"],
+            json!(true)
+        );
 
         let (status, headers, _) = send_req(
             &st,
@@ -1697,6 +1716,34 @@ mod tests {
         let (status, _, text) =
             register_client(&st, "Google", TEST_REDIRECT, "none").await;
         assert_eq!(status, StatusCode::CREATED, "{text}");
+    }
+
+    #[tokio::test]
+    async fn oauth_register_accepts_only_safe_chatgpt_redirect_uris() {
+        let st = test_state();
+        for uri in [
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            "https://chatgpt.com/connector/oauth/abc123",
+        ] {
+            let (status, _, text) = register_client(&st, "ChatGPT", uri, "none").await;
+            assert_eq!(status, StatusCode::CREATED, "{uri}: {text}");
+        }
+        for uri in [
+            "http://chatgpt.com/connector_platform_oauth_redirect",
+            "https://evilchatgpt.com/connector_platform_oauth_redirect",
+            "https://chatgpt.com.evil.example/connector_platform_oauth_redirect",
+            "https://chatgpt.com/connector_platform_oauth_redirect/extra",
+            "https://chatgpt.com/connector_platform_oauth_redirect?x=1",
+            "https://chatgpt.com/connector/oauth/",
+            "https://chatgpt.com/connector/oauth/abc/extra",
+            "https://chatgpt.com/connector/oauth/abc?x=1",
+            "https://chatgpt.com/connector/oauth/a%2Fb",
+            "https://chatgpt.com/other",
+        ] {
+            let (status, v, text) = register_client(&st, "ChatGPT", uri, "none").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {text}");
+            assert_eq!(v["error"], "invalid_redirect_uri", "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -1748,8 +1795,17 @@ mod tests {
             ],
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(headers.get("location").is_none());
+        assert_eq!(status, StatusCode::FOUND);
+        let (base, params) = location_params(&headers);
+        assert_eq!(base, TEST_REDIRECT);
+        assert_eq!(
+            params.get("error").map(String::as_str),
+            Some("invalid_request")
+        );
+        assert_eq!(
+            params.get("iss").map(String::as_str),
+            Some("https://gateway.test")
+        );
 
         let (status, headers, _) = post_form(
             &st,
@@ -1772,6 +1828,228 @@ mod tests {
         assert_eq!(status, StatusCode::FOUND);
         let (_, state) = code_from_location(&headers);
         assert_eq!(state, "state-123");
+        let (_, params) = location_params(&headers);
+        assert_eq!(
+            params.get("iss").map(String::as_str),
+            Some("https://gateway.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_authorization_error_redirects_include_issuer() {
+        let st = test_state();
+        let cb = "https://chatgpt.com/connector_platform_oauth_redirect";
+        let (status, v, text) = register_client(&st, "ChatGPT", cb, "none").await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let id = v["client_id"].as_str().unwrap();
+
+        let (status, headers, _) = post_form(
+            &st,
+            "/authorize",
+            &[
+                ("response_type", "code"),
+                ("client_id", id),
+                ("redirect_uri", cb),
+                ("code_challenge", PKCE_CHALLENGE),
+                ("code_challenge_method", "S256"),
+                ("scope", "mcp"),
+                ("state", "err-state"),
+                ("resource", "https://evil.example/mcp"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let (base, params) = location_params(&headers);
+        assert_eq!(base, cb);
+        assert_eq!(
+            params.get("error").map(String::as_str),
+            Some("invalid_target")
+        );
+        assert_eq!(
+            params.get("state").map(String::as_str),
+            Some("err-state")
+        );
+        assert_eq!(
+            params.get("iss").map(String::as_str),
+            Some("https://gateway.test")
+        );
+        assert!(!params.contains_key("code"));
+
+        let (status, headers, _) = post_form(
+            &st,
+            "/authorize",
+            &[
+                ("response_type", "code"),
+                ("client_id", id),
+                ("redirect_uri", "https://evil.example/cb"),
+                ("code_challenge", PKCE_CHALLENGE),
+                ("code_challenge_method", "S256"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(headers.get("location").is_none());
+    }
+
+    #[tokio::test]
+    async fn oauth_chatgpt_connector_flow_and_resource_binding() {
+        let st = test_state();
+        let cb = "https://chatgpt.com/connector/oauth/callback123";
+        let (status, v, text) = register_client(&st, "ChatGPT", cb, "none").await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let id = v["client_id"].as_str().unwrap();
+        let resource = "https://gateway.test/mcp";
+
+        let path = format!(
+            "/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge={PKCE_CHALLENGE}&code_challenge_method=S256&scope=mcp&state=s2&resource={}",
+            form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>(),
+            form_urlencoded::byte_serialize(cb.as_bytes()).collect::<String>(),
+            form_urlencoded::byte_serialize(resource.as_bytes()).collect::<String>(),
+        );
+        let (status, _, html) = get_req(&st, &path).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains(&format!("value=\"{resource}\"")), "{html}");
+
+        let (status, headers, text) = post_form(
+            &st,
+            "/authorize",
+            &[
+                ("response_type", "code"),
+                ("client_id", id),
+                ("redirect_uri", cb),
+                ("code_challenge", PKCE_CHALLENGE),
+                ("code_challenge_method", "S256"),
+                ("scope", "mcp"),
+                ("state", "s2"),
+                ("resource", resource),
+                ("password", "mcp-token-0123456789"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND, "{text}");
+        let (base, params) = location_params(&headers);
+        assert_eq!(base, cb);
+        assert_eq!(params.get("state").map(String::as_str), Some("s2"));
+        assert_eq!(
+            params.get("iss").map(String::as_str),
+            Some("https://gateway.test")
+        );
+        let code = params.get("code").unwrap();
+
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", cb),
+                ("client_id", id),
+                ("code_verifier", PKCE_VERIFIER),
+                ("resource", resource),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let token: Value = serde_json::from_str(&text).unwrap();
+        let access = token["access_token"].as_str().unwrap();
+        let refresh = token["refresh_token"].as_str().unwrap();
+
+        let (status, _, text) = mcp_req(
+            &st,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            access,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        let (status, _, text) = send_req(
+            &st,
+            Request::post("/mcp")
+                .header("host", "other.test")
+                .header("x-forwarded-proto", "https")
+                .header("authorization", format!("Bearer {access}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", id),
+                ("resource", "https://evil.example/mcp"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["error"], "invalid_target");
+
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", id),
+                ("resource", resource),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let token2: Value = serde_json::from_str(&text).unwrap();
+        let access2 = token2["access_token"].as_str().unwrap();
+        let (status, _, text) = mcp_req(
+            &st,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+            access2,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        // Authorization code exchange also rejects a mismatched resource.
+        let (status, headers, _) = post_form(
+            &st,
+            "/authorize",
+            &[
+                ("response_type", "code"),
+                ("client_id", id),
+                ("redirect_uri", cb),
+                ("code_challenge", PKCE_CHALLENGE),
+                ("code_challenge_method", "S256"),
+                ("scope", "mcp"),
+                ("state", "s3"),
+                ("resource", resource),
+                ("password", "mcp-token-0123456789"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FOUND);
+        let (_, params) = location_params(&headers);
+        let code = params.get("code").unwrap();
+        let (status, _, text) = post_form(
+            &st,
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", cb),
+                ("client_id", id),
+                ("code_verifier", PKCE_VERIFIER),
+                ("resource", "https://evil.example/mcp"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["error"], "invalid_target");
     }
 
     #[tokio::test]

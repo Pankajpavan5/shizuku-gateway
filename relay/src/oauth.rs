@@ -51,6 +51,7 @@ struct AuthCode {
     redirect_uri: String,
     challenge: String,
     scope: String,
+    resource: String,
     expires_at: u64,
 }
 
@@ -164,12 +165,15 @@ impl OAuthState {
         })
     }
 
-    fn valid_access_token(&mut self, token: &str) -> bool {
+    fn valid_access_token(&mut self, token: &str, expected_aud: &str) -> bool {
         self.prune();
         let Some(v) = self.verify(token) else {
             return false;
         };
         if v.get("typ").and_then(Value::as_str) != Some("access") {
+            return false;
+        }
+        if v.get("aud").and_then(Value::as_str) != Some(expected_aud) {
             return false;
         }
         let Some(gid) = v.get("gid").and_then(Value::as_str) else {
@@ -219,7 +223,8 @@ pub(crate) async fn is_mcp_authorized(st: &App, headers: &HeaderMap) -> bool {
     if ct_eq(tok, &st.mcp_token) {
         return true;
     }
-    st.oauth.lock().await.valid_access_token(tok)
+    let expected_aud = format!("{}/mcp", public_base(headers));
+    st.oauth.lock().await.valid_access_token(tok, &expected_aud)
 }
 
 /// Public origin from the proxy headers. Falls back to http://localhost.
@@ -329,6 +334,18 @@ fn valid_redirect_uri(uri: &str) -> bool {
         if authority.is_empty() || authority.contains('@') {
             return false;
         }
+        if authority.eq_ignore_ascii_case("chatgpt.com") {
+            if path == "/connector_platform_oauth_redirect" {
+                return true;
+            }
+            if let Some(id) = path.strip_prefix("/connector/oauth/") {
+                return !id.is_empty()
+                    && id.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+                    });
+            }
+            return false;
+        }
         let google_host = authority.eq_ignore_ascii_case("oauth-redirect.googleusercontent.com")
             || authority.eq_ignore_ascii_case("oauth-redirect-sandbox.googleusercontent.com")
             || authority.eq_ignore_ascii_case("oauth-redirect-test.googleusercontent.com");
@@ -372,18 +389,22 @@ fn esc_html(s: &str) -> String {
     out
 }
 
+struct AuthBase {
+    client_id: String,
+    redirect_uri: String,
+    state: String,
+}
+
 struct AuthRequest {
     client_id: String,
     redirect_uri: String,
     code_challenge: String,
     scope: String,
     state: String,
+    resource: String,
 }
 
-fn parse_auth_request(p: &HashMap<String, String>) -> Result<AuthRequest, String> {
-    if p.get("response_type").map(String::as_str) != Some("code") {
-        return Err("response_type must be code".into());
-    }
+fn parse_auth_base(p: &HashMap<String, String>) -> Result<AuthBase, String> {
     let client_id = p
         .get("client_id")
         .filter(|s| !s.is_empty())
@@ -394,16 +415,38 @@ fn parse_auth_request(p: &HashMap<String, String>) -> Result<AuthRequest, String
         .filter(|s| !s.is_empty())
         .ok_or("redirect_uri is required")?
         .clone();
+    let state = p.get("state").cloned().unwrap_or_default();
+    if state.len() > 2048 || state.chars().any(|c| c.is_control()) {
+        return Err("invalid state".into());
+    }
+    Ok(AuthBase {
+        client_id,
+        redirect_uri,
+        state,
+    })
+}
+
+fn parse_auth_rest(
+    p: &HashMap<String, String>,
+    base: &AuthBase,
+    expected_resource: &str,
+) -> Result<AuthRequest, (&'static str, String)> {
+    if p.get("response_type").map(String::as_str) != Some("code") {
+        return Err(("invalid_request", "response_type must be code".into()));
+    }
     let code_challenge = p
         .get("code_challenge")
         .filter(|s| !s.is_empty())
-        .ok_or("code_challenge is required")?
+        .ok_or(("invalid_request", "code_challenge is required".into()))?
         .clone();
     if !valid_pkce_value(&code_challenge) {
-        return Err("invalid code_challenge".into());
+        return Err(("invalid_request", "invalid code_challenge".into()));
     }
     if p.get("code_challenge_method").map(String::as_str) != Some("S256") {
-        return Err("code_challenge_method must be S256".into());
+        return Err((
+            "invalid_request",
+            "code_challenge_method must be S256".into(),
+        ));
     }
     let scope = p
         .get("scope")
@@ -411,18 +454,25 @@ fn parse_auth_request(p: &HashMap<String, String>) -> Result<AuthRequest, String
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "mcp".to_string());
     if scope.len() > 200 || !scope.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-        return Err("invalid scope".into());
+        return Err(("invalid_request", "invalid scope".into()));
     }
-    let state = p.get("state").cloned().unwrap_or_default();
-    if state.len() > 2048 || state.chars().any(|c| c.is_control()) {
-        return Err("invalid state".into());
-    }
+    let resource = match p.get("resource").filter(|s| !s.is_empty()) {
+        Some(r) if r == expected_resource => r.clone(),
+        Some(_) => {
+            return Err((
+                "invalid_target",
+                format!("resource must be {expected_resource}"),
+            ))
+        }
+        None => expected_resource.to_string(),
+    };
     Ok(AuthRequest {
-        client_id,
-        redirect_uri,
+        client_id: base.client_id.clone(),
+        redirect_uri: base.redirect_uri.clone(),
         code_challenge,
         scope,
-        state,
+        state: base.state.clone(),
+        resource,
     })
 }
 
@@ -463,24 +513,64 @@ fn consent_page(client: &Client, req: &AuthRequest, error: Option<&str>) -> Stri
             hidden("code_challenge_method", "S256"),
             hidden("scope", &req.scope),
             hidden("state", &req.state),
+            hidden("resource", &req.resource),
         ]
         .join("")
     )
 }
 
-async fn validate_client_redirect(st: &App, req: &AuthRequest) -> Result<Client, &'static str> {
+fn push_query(location: &mut String, key: &str, value: &str) {
+    location.push(if location.contains('?') { '&' } else { '?' });
+    location.push_str(&urlencode(key));
+    location.push('=');
+    location.push_str(&urlencode(value));
+}
+
+fn redirect_response(location: &str) -> Response {
+    let Ok(loc) = HeaderValue::from_str(location) else {
+        return plain_error(StatusCode::BAD_REQUEST, "invalid redirect_uri");
+    };
+    let mut res = StatusCode::FOUND.into_response();
+    res.headers_mut().insert(LOCATION, loc);
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn oauth_error_redirect(
+    redirect_uri: &str,
+    issuer: &str,
+    state: &str,
+    error: &str,
+    desc: &str,
+) -> Response {
+    let mut location = redirect_uri.to_string();
+    push_query(&mut location, "error", error);
+    push_query(&mut location, "error_description", desc);
+    if !state.is_empty() {
+        push_query(&mut location, "state", state);
+    }
+    push_query(&mut location, "iss", issuer);
+    redirect_response(&location)
+}
+
+async fn validate_client_redirect(
+    st: &App,
+    client_id: &str,
+    redirect_uri: &str,
+) -> Result<Client, &'static str> {
     let client = {
         let mut o = st.oauth.lock().await;
         o.prune();
-        o.client(&req.client_id)
+        o.client(client_id)
     };
     let Some(client) = client else {
         return Err("invalid client_id");
     };
     let redirect_ok = if client.allow_any_redirect {
-        valid_redirect_uri(&req.redirect_uri)
+        valid_redirect_uri(redirect_uri)
     } else {
-        client.redirect_uris.iter().any(|u| u == &req.redirect_uri)
+        client.redirect_uris.iter().any(|u| u == redirect_uri)
     };
     if !redirect_ok {
         return Err("redirect_uri is not registered for this client");
@@ -514,6 +604,7 @@ pub(crate) async fn authorization_server_metadata(headers: HeaderMap) -> Json<Va
             "client_secret_post",
             "client_secret_basic"
         ],
+        "authorization_response_iss_parameter_supported": true,
         "scopes_supported": ["mcp"],
     }))
 }
@@ -560,7 +651,7 @@ pub(crate) async fn register(State(st): State<App>, body: String) -> Response {
             return oauth_err(
                 StatusCode::BAD_REQUEST,
                 "invalid_redirect_uri",
-                "redirect_uri must be a Google OAuth redirect URL or localhost",
+                "redirect_uri must be a Google, ChatGPT, or localhost URL",
             );
         }
         redirect_uris.push(u.to_string());
@@ -626,31 +717,55 @@ pub(crate) async fn register(State(st): State<App>, body: String) -> Response {
     json_no_store(StatusCode::CREATED, res)
 }
 
-pub(crate) async fn authorize_page(State(st): State<App>, uri: Uri) -> Response {
+pub(crate) async fn authorize_page(
+    State(st): State<App>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
     let params = parse_pairs(uri.query().unwrap_or(""));
-    let req = match parse_auth_request(&params) {
-        Ok(r) => r,
+    let issuer = public_base(&headers);
+    let base = match parse_auth_base(&params) {
+        Ok(b) => b,
         Err(e) => return plain_error(StatusCode::BAD_REQUEST, &e),
     };
-    let client = match validate_client_redirect(&st, &req).await {
+    let client = match validate_client_redirect(&st, &base.client_id, &base.redirect_uri).await {
         Ok(c) => c,
         Err(e) => return plain_error(StatusCode::BAD_REQUEST, e),
+    };
+    let expected_resource = format!("{issuer}/mcp");
+    let req = match parse_auth_rest(&params, &base, &expected_resource) {
+        Ok(r) => r,
+        Err((code, desc)) => {
+            return oauth_error_redirect(&base.redirect_uri, &issuer, &base.state, code, &desc)
+        }
     };
     html_response(StatusCode::OK, consent_page(&client, &req, None))
 }
 
-pub(crate) async fn authorize_submit(State(st): State<App>, body: String) -> Response {
+pub(crate) async fn authorize_submit(
+    State(st): State<App>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     if body.len() > 16 * 1024 {
         return plain_error(StatusCode::BAD_REQUEST, "request body too large");
     }
     let params = parse_pairs(&body);
-    let req = match parse_auth_request(&params) {
-        Ok(r) => r,
+    let issuer = public_base(&headers);
+    let base = match parse_auth_base(&params) {
+        Ok(b) => b,
         Err(e) => return plain_error(StatusCode::BAD_REQUEST, &e),
     };
-    let client = match validate_client_redirect(&st, &req).await {
+    let client = match validate_client_redirect(&st, &base.client_id, &base.redirect_uri).await {
         Ok(c) => c,
         Err(e) => return plain_error(StatusCode::BAD_REQUEST, e),
+    };
+    let expected_resource = format!("{issuer}/mcp");
+    let req = match parse_auth_rest(&params, &base, &expected_resource) {
+        Ok(r) => r,
+        Err((code, desc)) => {
+            return oauth_error_redirect(&base.redirect_uri, &issuer, &base.state, code, &desc)
+        }
     };
     let password = params.get("password").map(String::as_str).unwrap_or("");
     if !ct_eq(password, &st.mcp_token) {
@@ -670,28 +785,18 @@ pub(crate) async fn authorize_submit(State(st): State<App>, body: String) -> Res
                 redirect_uri: req.redirect_uri.clone(),
                 challenge: req.code_challenge.clone(),
                 scope: req.scope.clone(),
+                resource: req.resource.clone(),
                 expires_at: now_u64() + CODE_TTL,
             },
         );
     }
-    let sep = if req.redirect_uri.contains('?') {
-        '&'
-    } else {
-        '?'
-    };
-    let mut location = format!("{}{}code={}", req.redirect_uri, sep, urlencode(&code));
+    let mut location = req.redirect_uri.clone();
+    push_query(&mut location, "code", &code);
     if !req.state.is_empty() {
-        location.push_str("&state=");
-        location.push_str(&urlencode(&req.state));
+        push_query(&mut location, "state", &req.state);
     }
-    let Ok(loc) = HeaderValue::from_str(&location) else {
-        return plain_error(StatusCode::BAD_REQUEST, "invalid redirect_uri");
-    };
-    let mut res = StatusCode::FOUND.into_response();
-    res.headers_mut().insert(LOCATION, loc);
-    res.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    res
+    push_query(&mut location, "iss", &issuer);
+    redirect_response(&location)
 }
 
 fn extract_client_auth(
@@ -734,6 +839,7 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
         );
     }
     let p = parse_pairs(&body);
+    let expected_aud = format!("{}/mcp", public_base(&headers));
     let (client_id, secret) = match extract_client_auth(&headers, &p) {
         Ok(v) => v,
         Err(e) => return oauth_err(StatusCode::UNAUTHORIZED, "invalid_client", &e),
@@ -811,12 +917,22 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
                         "authorization code does not match request",
                     );
                 }
+                if let Some(requested) = p.get("resource").filter(|s| !s.is_empty()) {
+                    if requested != &record.resource {
+                        return oauth_err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_target",
+                            "resource does not match authorization request",
+                        );
+                    }
+                }
                 let gid = random_token(16);
                 let access = o.sign(&json!({
                     "typ": "access",
                     "gid": gid,
                     "jti": random_token(8),
                     "cid": client_id.clone(),
+                    "aud": record.resource.clone(),
                     "scope": record.scope.clone(),
                     "exp": now + ACCESS_TTL,
                 }));
@@ -824,6 +940,7 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
                     "typ": "refresh",
                     "gid": gid,
                     "cid": client_id.clone(),
+                    "aud": record.resource.clone(),
                     "scope": record.scope.clone(),
                     "exp": now + REFRESH_TTL,
                 }));
@@ -882,6 +999,20 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
                         "refresh token was revoked",
                     );
                 }
+                let aud = record
+                    .get("aud")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| expected_aud.clone());
+                if let Some(requested) = p.get("resource").filter(|s| !s.is_empty()) {
+                    if requested != &aud {
+                        return oauth_err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_target",
+                            "resource does not match refresh token",
+                        );
+                    }
+                }
                 let scope = record
                     .get("scope")
                     .and_then(Value::as_str)
@@ -892,6 +1023,7 @@ pub(crate) async fn token(State(st): State<App>, headers: HeaderMap, body: Strin
                     "gid": gid,
                     "jti": random_token(8),
                     "cid": client_id.clone(),
+                    "aud": aud,
                     "scope": scope.clone(),
                     "exp": now + ACCESS_TTL,
                 }));
